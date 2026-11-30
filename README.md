@@ -53,7 +53,7 @@ MCP server that turns [Complete Codes](https://www.complete.codes) into an agent
 ### Full access (read + write)
 
 1. Sign in at [app.complete.codes](https://app.complete.codes) with your GitHub account.
-2. Open DevTools → Application. The token is the **Privy identity token** — find it for `https://app.complete.codes` under **Cookies** (or **Local Storage**) as `privy:id_token` and copy its value. (This is an ES256 JWT tied to your GitHub account. ⚠️ It expires after **~1h** — see the DX note in [Notes](#notes).)
+2. Open DevTools → Application. The token is the **Privy identity token** — find it for `https://app.complete.codes` under **Local Storage** as `privy:id_token` (or under **Cookies** as `privy-id-token`) and copy its value. (This is an ES256 JWT tied to your GitHub account. ⚠️ It expires after **~1h** — see the DX note in [Notes](#notes).)
 3. Add `CC_API_TOKEN` to your MCP config:
 
 ```json

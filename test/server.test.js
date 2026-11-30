@@ -276,6 +276,8 @@ const MOCK_ROUTES = {
     const owner = url.searchParams.get("owner");
     const repo = url.searchParams.get("repo");
     if (repo === "broken") return [500, { message: "Error processing the request." }];
+    if (repo === "locked") return UNAUTHORIZED();
+    if (repo === "odd") return [400, { error: { code: "bad_request" } }];
     const sprint = SPRINTS_BY_REPO[repo];
     return sprint ? [200, sprint] : [404, { message: `No active sprint found for ${owner}/${repo}` }];
   },
@@ -329,6 +331,23 @@ describe("public tools report what the API actually returned", () => {
     expect(txt).not.toMatch(/no sprint found/i);
   });
 
+  test("get_sprint_for_repo: 401 → isError with the token refresh hint, not 'No sprint found'", async () => {
+    const resp = await server.call("get_sprint_for_repo", { owner: "acme", repo: "locked" });
+    expect(resp.result.isError).toBe(true);
+    const txt = textOf(resp);
+    expect(txt).toContain("Authentication failed (401)");
+    expect(txt).toContain("privy:id_token");
+    expect(txt).not.toMatch(/no sprint found/i);
+  });
+
+  test("a non-string `error` field falls back to the raw body (no [object Object])", async () => {
+    const resp = await server.call("get_sprint_for_repo", { owner: "acme", repo: "odd" });
+    expect(resp.result.isError).toBe(true);
+    const txt = textOf(resp);
+    expect(txt).toContain('API 400: {"error":{"code":"bad_request"}}');
+    expect(txt).not.toContain("[object Object]");
+  });
+
   test.each([
     { args: {}, expected: "No active funded sprints right now. Check again later, or use get_sprint_for_repo for a specific repository." },
     { args: { language: "Rust" }, expected: "No active funded sprints match your filters right now. Try broader filters, check again later, or use get_sprint_for_repo for a specific repository." },
@@ -337,6 +356,26 @@ describe("public tools report what the API actually returned", () => {
     expect(resp.result.isError).toBeFalsy();
     expect(textOf(resp)).toBe(expected);
     expect(api.requests.at(-1)).toMatchObject({ path: "/v1/sprints", query: { status: "active", ...args } });
+  });
+});
+
+describe("an unreachable API is an error, never 'No sprint found'", () => {
+  let server;
+  beforeAll(async () => {
+    // Start a mock API only to learn a free port, then close it: every call
+    // now fails at the network level (connection refused), with no HTTP status.
+    const api = await startMockApi(MOCK_ROUTES);
+    const deadUrl = api.url;
+    api.close();
+    server = bootServer({ CC_API_URL: deadUrl });
+    await server.init();
+  });
+  afterAll(() => server?.close());
+
+  test("get_sprint_for_repo: network failure → isError", async () => {
+    const resp = await server.call("get_sprint_for_repo", { owner: "acme", repo: "live" });
+    expect(resp.result.isError).toBe(true);
+    expect(textOf(resp)).not.toMatch(/no sprint found/i);
   });
 });
 

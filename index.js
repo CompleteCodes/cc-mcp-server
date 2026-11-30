@@ -23,7 +23,7 @@ function requireToken() {
   if (!API_TOKEN) {
     throw new Error(
       "CC_API_TOKEN is not set. This tool requires authentication. " +
-      "Obtain a token by signing in at https://app.complete.codes (DevTools → Application → Cookies or Local Storage → copy `privy:id_token`) " +
+      "Obtain a token by signing in at https://app.complete.codes (DevTools → Application → Local Storage → https://app.complete.codes → copy the value of `privy:id_token`, or of the `privy-id-token` cookie) " +
       "and set it in your MCP config: { \"env\": { \"CC_API_TOKEN\": \"<token>\" } }. " +
       "The token is a Privy identity token tied to your GitHub account; it expires after ~1h."
     );
@@ -37,10 +37,12 @@ async function apiError(res) {
   const text = await res.text().catch(() => "");
   let parsed;
   try { parsed = JSON.parse(text); } catch { parsed = null; }
-  const msg = parsed?.message || parsed?.error || text || res.statusText;
+  // Only a string `message`/`error` is a usable message; anything else (an
+  // object, an array) falls back to the raw body so no detail is lost.
+  const msg = [parsed?.message, parsed?.error].find((m) => typeof m === "string" && m) || text || res.statusText;
   const err = new Error(
     res.status === 401
-      ? `Authentication failed (401). Your CC_API_TOKEN is missing, expired, or invalid. Sign in at https://app.complete.codes and copy a fresh privy:id_token (Privy identity tokens expire after ~1h). Original error: ${msg}`
+      ? `Authentication failed (401). Your CC_API_TOKEN is missing, expired, or invalid. Sign in at https://app.complete.codes and copy a fresh privy:id_token from Local Storage (or the privy-id-token cookie); Privy identity tokens expire after ~1h. Original error: ${msg}`
       : `API ${res.status}: ${msg}`
   );
   err.status = res.status;
