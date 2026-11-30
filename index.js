@@ -650,7 +650,7 @@ server.tool(
         withAddress
           ? `Pay with USDC: ${send} to ${withAddress.smart_account_address}.`
           : `Pay with USDC: the deposit address is still being generated. Call get_sprint_details with sprint_id "${id}" in a minute to get it, then ${send} to that address.`,
-        `The 5% USDC fee (min $0.05) comes out of what arrives, so at least $${amount} lands in the pool. Sending less still makes the task go live, with a smaller pool: sending just $${amount} leaves $${usd(usdcPoolAfterFeeCents(poolCents))} for the solver. Send USDC on ${CHAIN_NAMES[chain] || `chain_id ${chain}`} only.`,
+        `The 5% USDC fee (min $0.05) comes out of what arrives, so at least $${amount} lands in the pool. Sending less than that but at least ${amount} also makes the task go live, with a smaller pool (sending exactly ${amount} leaves ${usd(usdcPoolAfterFeeCents(poolCents))} for the solver); less than ${amount} leaves it waiting for the rest. Send USDC on ${CHAIN_NAMES[chain] || `chain_id ${chain}`} only.`,
       ];
     }
     // createSprint keeps one unpaid paid draft per funder, in any repository.

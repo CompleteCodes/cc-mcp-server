@@ -653,7 +653,7 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     const txt = textOf(resp);
     expect(txt).toContain(`Pay with USDC: send exactly ${send} USDC on Base (chain_id 8453) to ${DEPOSIT_ADDRESS}.`);
     expect(txt).toContain(`so at least $${amount_usd.toFixed(2)} lands in the pool.`);
-    expect(txt).toContain(`Sending less still makes the task go live, with a smaller pool: sending just $${amount_usd.toFixed(2)} leaves $${short} for the solver.`);
+    expect(txt).toContain(`Sending less than that but at least ${amount_usd.toFixed(2)} also makes the task go live, with a smaller pool (sending exactly ${amount_usd.toFixed(2)} leaves ${short} for the solver); less than ${amount_usd.toFixed(2)} leaves it waiting for the rest.`);
   });
 
   test("usdc: no deposit address at creation → polls GET /v1/sprint until it appears", async () => {
