@@ -5,6 +5,9 @@ on:
     branches: [main]
   push:
     branches: [main]
+    # The publish job below runs only for these tag pushes. Without a `tags`
+    # filter next to `branches`, GitHub never starts this workflow for a tag.
+    tags: ['v*']
 
 jobs:
   test:
@@ -40,5 +43,7 @@ jobs:
         with:
           node-version: '20'
           registry-url: 'https://registry.npmjs.org'
+      # Trusted Publishing (OIDC) needs npm CLI >= 11.5.1; Node 20 bundles npm 10.
+      - run: npm install -g npm@^11.5.1
       - run: npm ci
       - run: npm publish --access public --provenance
