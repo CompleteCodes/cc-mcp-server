@@ -1,5 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll } from "vitest";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
@@ -7,10 +9,12 @@ import { dirname, resolve } from "node:path";
 // over stdio exactly like an agent runtime does. Catches regressions in tool
 // registration, argument schemas, offline math, and auth-error surface — all
 // without hitting the live API (authenticated tools short-circuit on missing
-// CC_API_TOKEN before any fetch).
+// CC_API_TOKEN before any fetch; tools that do call the API are pointed at a
+// local mock via CC_API_URL).
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = resolve(__dirname, "..", "index.js");
+const PKG = JSON.parse(readFileSync(resolve(__dirname, "..", "package.json"), "utf8"));
 
 /** Spawn one MCP server per test file, do the initialize handshake, yield a
  *  `call(name, args)` helper that sends requests and resolves with the parsed
@@ -48,13 +52,16 @@ function bootServer(env = {}) {
     return new Promise((resolvePromise, reject) => {
       pending.set(id, resolvePromise);
       proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      // Defensive timeout — a real test run should complete in < 1s per call.
+      // Defensive timeout. Calls normally answer in well under 1s, but on a
+      // loaded machine the first one (`initialize`) waits for node to start and
+      // load the SDK, which can take several seconds. Keep this below vitest's
+      // testTimeout/hookTimeout (vitest.config.js) so a hang names the method.
       setTimeout(() => {
         if (pending.has(id)) {
           pending.delete(id);
           reject(new Error(`Timed out waiting for ${method}(id=${id})`));
         }
-      }, 5000);
+      }, 20000);
     });
   }
 
@@ -84,10 +91,11 @@ describe("MCP server boots cleanly", () => {
   });
   afterAll(() => server?.close());
 
-  test("initialize reports the expected server name + version", async () => {
+  test("initialize reports the expected server name + the package.json version", async () => {
     const resp = await server.init();
     expect(resp.result.serverInfo.name).toBe("complete-codes");
     expect(resp.result.serverInfo.version).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(resp.result.serverInfo.version).toBe(PKG.version);
   });
 
   test("tools/list registers exactly the expected tool set", async () => {
@@ -218,5 +226,143 @@ describe("authenticated tools surface an actionable error without CC_API_TOKEN",
     const txt = resp.result.content[0].text;
     expect(txt).toMatch(/CC_API_TOKEN is not set/);
     expect(txt).toMatch(/app\.complete\.codes/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tools that call the REST API, run against a local mock of it.
+// ---------------------------------------------------------------------------
+
+/** Start a stand-in for the Complete Codes REST API on 127.0.0.1 (random
+ *  port). `routes` maps "METHOD /path" to `(url) => [status, body]`; anything
+ *  else gets a 404. Every request is recorded for assertions. */
+function startMockApi(routes) {
+  const requests = [];
+  const http = createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    requests.push({
+      method: req.method,
+      path: url.pathname,
+      query: Object.fromEntries(url.searchParams),
+      authorization: req.headers.authorization,
+    });
+    const route = routes[`${req.method} ${url.pathname}`];
+    const [status, body] = route ? route(url) : [404, { message: "Not Found" }];
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(body));
+  });
+  return new Promise((resolveStart, rejectStart) => {
+    http.once("error", rejectStart);
+    http.listen(0, "127.0.0.1", () => {
+      resolveStart({
+        url: `http://127.0.0.1:${http.address().port}`,
+        requests,
+        close: () => { http.closeAllConnections(); http.close(); },
+      });
+    });
+  });
+}
+
+// Shapes and messages mirror the real Lambdas: getSprintByRepo returns the
+// newest `active` or `funding` sprint for the repo, or 404 when there is none;
+// the API Gateway authorizer rejects a bad token with 401 {"message":"Unauthorized"}.
+const SPRINTS_BY_REPO = {
+  live:    { _id: "64b0000000000000000000a1", repository_owner: "acme", repository_name: "live",    status: "active",  branch: "main", current_pool: 500, next_payout: 8, slider_rate: 0.016 },
+  pending: { _id: "64b0000000000000000000f1", repository_owner: "acme", repository_name: "pending", status: "funding", branch: "main", current_pool: 0,   next_payout: 0, slider_rate: 0.016 },
+};
+const UNAUTHORIZED = () => [401, { message: "Unauthorized" }];
+const MOCK_ROUTES = {
+  "GET /v1/repos/sprint": (url) => {
+    const owner = url.searchParams.get("owner");
+    const repo = url.searchParams.get("repo");
+    if (repo === "broken") return [500, { message: "Error processing the request." }];
+    const sprint = SPRINTS_BY_REPO[repo];
+    return sprint ? [200, sprint] : [404, { message: `No active sprint found for ${owner}/${repo}` }];
+  },
+  "GET /v1/sprints": () => [200, { sprints: [], totalRecords: 0, page: 1, totalPages: 0 }],
+  "GET /v1/earnings": UNAUTHORIZED,
+  "GET /v1/earnings/summary": UNAUTHORIZED,
+  "POST /v1/sprint/cancel": UNAUTHORIZED,
+};
+
+describe("public tools report what the API actually returned", () => {
+  let api, server;
+  beforeAll(async () => {
+    api = await startMockApi(MOCK_ROUTES);
+    server = bootServer({ CC_API_URL: api.url });
+    await server.init();
+  });
+  afterAll(() => { server?.close(); api?.close(); });
+
+  test("get_sprint_for_repo: active sprint → payout details plus its status", async () => {
+    const resp = await server.call("get_sprint_for_repo", { owner: "acme", repo: "live" });
+    expect(resp.result.isError).toBeFalsy();
+    const txt = textOf(resp);
+    expect(txt).toContain("Active sprint found for acme/live:");
+    expect(txt).toContain("Status: active");
+    expect(txt).toContain("Payout: ~$8.00/merge, Pool: $500.00, Branch: main, Slider: 2%");
+    expect(api.requests.at(-1)).toMatchObject({ method: "GET", path: "/v1/repos/sprint", query: { owner: "acme", repo: "live" } });
+  });
+
+  test("get_sprint_for_repo: funding sprint → exists but not live yet, never 'active'", async () => {
+    const resp = await server.call("get_sprint_for_repo", { owner: "acme", repo: "pending" });
+    expect(resp.result.isError).toBeFalsy();
+    const txt = textOf(resp);
+    expect(txt).toContain("Sprint found for acme/pending, but it is not live yet");
+    expect(txt).toContain("Status: funding");
+    expect(txt).toContain("Pool: $0.00");
+    expect(txt).not.toMatch(/active sprint/i);
+    expect(txt).not.toContain("/merge");
+  });
+
+  test("get_sprint_for_repo: 404 → 'No sprint found'", async () => {
+    const resp = await server.call("get_sprint_for_repo", { owner: "acme", repo: "nothing-here" });
+    expect(resp.result.isError).toBeFalsy();
+    expect(textOf(resp)).toBe("No sprint found for acme/nothing-here.");
+  });
+
+  test("get_sprint_for_repo: 500 → isError with the API message, not 'No sprint found'", async () => {
+    const resp = await server.call("get_sprint_for_repo", { owner: "acme", repo: "broken" });
+    expect(resp.result.isError).toBe(true);
+    const txt = textOf(resp);
+    expect(txt).toContain("API 500: Error processing the request.");
+    expect(txt).not.toMatch(/no sprint found/i);
+  });
+
+  test.each([
+    { args: {}, expected: "No active funded sprints right now. Check again later, or use get_sprint_for_repo for a specific repository." },
+    { args: { language: "Rust" }, expected: "No active funded sprints match your filters right now. Try broader filters, check again later, or use get_sprint_for_repo for a specific repository." },
+  ])("list_funded_repos: empty result with args $args", async ({ args, expected }) => {
+    const resp = await server.call("list_funded_repos", args);
+    expect(resp.result.isError).toBeFalsy();
+    expect(textOf(resp)).toBe(expected);
+    expect(api.requests.at(-1)).toMatchObject({ path: "/v1/sprints", query: { status: "active", ...args } });
+  });
+});
+
+describe("an expired token gets the same actionable 401 on GET and write tools", () => {
+  const DUMMY_TOKEN = "dummy";
+  let api, server;
+  beforeAll(async () => {
+    api = await startMockApi(MOCK_ROUTES);
+    server = bootServer({ CC_API_URL: api.url, CC_API_TOKEN: DUMMY_TOKEN });
+    await server.init();
+  });
+  afterAll(() => { server?.close(); api?.close(); });
+
+  // get_my_earnings* go through apiGet, cancel_sprint through apiJson; both
+  // must use the shared error helper's 401 text.
+  test.each([
+    { name: "get_my_earnings_summary", args: {} },
+    { name: "get_my_earnings",         args: {} },
+    { name: "cancel_sprint",           args: { sprint_id: "deadbeefdeadbeefdeadbeef" } },
+  ])("$name → 401 tells the user to copy a fresh privy:id_token", async ({ name, args }) => {
+    const resp = await server.call(name, args);
+    expect(resp.result.isError).toBe(true);
+    const txt = textOf(resp);
+    expect(txt).toContain("Authentication failed (401)");
+    expect(txt).toContain("privy:id_token");
+    expect(txt).toContain("Original error: Unauthorized");
+    expect(api.requests.at(-1).authorization).toBe(`Bearer ${DUMMY_TOKEN}`);
   });
 });
