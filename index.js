@@ -30,6 +30,44 @@ function requireToken() {
   }
 }
 
+// The dev API (CC_API_URL=https://api-dev.complete.codes) belongs to the dev
+// web app and runs on Ethereum Sepolia; any other API is treated as production.
+const ON_DEV_API = (() => {
+  try {
+    return new URL(API_BASE).hostname === "api-dev.complete.codes";
+  } catch {
+    return false; // An invalid CC_API_URL makes the API call itself fail, with its own error.
+  }
+})();
+const APP_URL = ON_DEV_API ? "https://app-dev.complete.codes" : "https://app.complete.codes";
+
+// POST /v1/sprint/fund takes the funder's verifier id (`github|<GitHub user id>`)
+// from the request body and answers 400 without it. Read it from CC_API_TOKEN
+// the way the backend reads the identity token (createSprint/privyAuth.js
+// parseIdentityClaims): the payload's `linked_accounts` claim is a JSON string,
+// and the first `github_oauth` account's `subject` is the GitHub user id. The
+// payload is only decoded here, not verified: the API verifies the token.
+function verifierIdFromToken() {
+  requireToken();
+  let github = null;
+  try {
+    const payload = JSON.parse(Buffer.from(API_TOKEN.split(".")[1], "base64url").toString("utf8"));
+    const accounts = JSON.parse(payload.linked_accounts);
+    if (Array.isArray(accounts)) github = accounts.find((a) => a && a.type === "github_oauth") || null;
+  } catch {
+    github = null;
+  }
+  if (github?.subject === undefined || github?.subject === null) {
+    // Never echo the token itself.
+    throw new Error(
+      "CC_API_TOKEN is not a Privy identity token with a linked GitHub account, so the funder's verifier_id that payment links need cannot be derived from it. " +
+      `Set CC_API_TOKEN to the Privy identity token of an account that signs in with GitHub: sign in at ${APP_URL} with GitHub and copy a fresh \`privy:id_token\` from Local Storage (or the \`privy-id-token\` cookie). ` +
+      "fund_sprint also accepts verifier_id (`github|<your GitHub user id>`) as an argument."
+    );
+  }
+  return `github|${github.subject}`;
+}
+
 // Build the Error for a non-2xx API response. Shared by apiGet and apiJson so
 // every tool reports API failures the same way: `err.status` carries the HTTP
 // status, and a 401 always says how to refresh CC_API_TOKEN.
@@ -75,6 +113,117 @@ async function apiJson(method, path, body = {}) {
   });
   if (!res.ok) throw await apiError(res);
   return res.json();
+}
+
+// ============================================================================
+// PAID TASKS
+// ============================================================================
+// A task sprint (created by post_paid_task) pays its whole pool to the one
+// merged PR whose description closes the task's GitHub issue (`Fixes #N`,
+// `Closes #N`, `Resolves #N`); other merges earn nothing. The API marks it with
+// `task_issue_number` and `task_issue_url` (CompleteCodes/aws#522).
+
+const GITHUB_APP_INSTALL_URL = "https://github.com/apps/complete-codes/installations/new";
+const CHAIN_NAMES = { 8453: "Base", 11155111: "Ethereum Sepolia" };
+
+// Task amounts (the pool, in USD) each payment method accepts.
+const TASK_PAYMENT_LIMITS = {
+  card: { label: "card", min: 20, max: 2500, range: "$20 to $2,500" },
+  usdc: { label: "USDC", min: 1, max: 950, range: "$1 to $950" },
+};
+
+// A new sprint's smart_account_address is filled asynchronously by a backend
+// Lambda, ~10 s after creation.
+const ADDRESS_POLL_ATTEMPTS = 6;
+const ADDRESS_POLL_INTERVAL_MS = 3000;
+
+/** The amount a task pays its solver. A USDC payment sets `budget` to the
+ *  gross that arrived and `initial_pool` to what is left after the fee; the
+ *  current pool is 0 before the payment and again after the payout. */
+function taskAmount(sprint) {
+  const initialPool = Number(sprint.initial_pool) || 0;
+  if (initialPool > 0) return initialPool;
+  const currentPool = Number(sprint.current_pool) || 0;
+  if (currentPool > 0) return currentPool;
+  return Number(sprint.budget) || 0;
+}
+
+/** The task a sprint pays for, or null for a regular (slider) sprint. */
+function sprintTask(sprint) {
+  const number = Number(sprint?.task_issue_number);
+  if (!Number.isInteger(number) || number <= 0) return null;
+  return {
+    number,
+    url: sprint.task_issue_url || `https://github.com/${sprint.repository_owner}/${sprint.repository_name}/issues/${number}`,
+    amount: taskAmount(sprint),
+  };
+}
+
+function taskSummary(task) {
+  return `$${task.amount.toFixed(2)} for #${task.number}, paid to the merged PR that closes it: ${task.url}`;
+}
+
+function taskClaimRule(n) {
+  return `Only a merged PR whose description says Fixes #${n} (or Closes #${n} / Resolves #${n}) is paid; other merges earn nothing.`;
+}
+
+/** createSprint requires chain_id: Ethereum Sepolia on the dev API, Base in production. */
+function defaultChainId() {
+  return ON_DEV_API ? 11155111 : 8453;
+}
+
+function chainLabel(chainId) {
+  return CHAIN_NAMES[chainId] ? `${CHAIN_NAMES[chainId]} (chain_id ${chainId})` : `chain_id ${chainId}`;
+}
+
+const usd = (cents) => (cents / 100).toFixed(2);
+
+/** Card fee in cents for a pool of `poolCents`: 10 % rounded half up, at least
+ *  $3, in integers exactly like fundSprint (funding_rules.card_fee_cents), which
+ *  prices the Stripe link with it. */
+function cardFeeCents(poolCents) {
+  return Math.max(300, Math.floor((poolCents + 5) / 10));
+}
+
+/** USDC: the smallest transfer, in cents, that leaves at least `poolCents` in
+ *  the pool. The backend keeps 5 % of what arrives (min $0.05) and credits the
+ *  rest; rounding that fee UP to the cent here keeps the pool at the target, or
+ *  at most a cent above it, whatever rounding the backend applies. */
+function usdcGrossCents(poolCents) {
+  const poolAfterFee = (g) => g - Math.max(5, Math.ceil((g * 5) / 100));
+  let g = poolCents + 5;
+  while (poolAfterFee(g) < poolCents) g += 1;
+  return g;
+}
+
+/** What lands in the pool when exactly `sentCents` of USDC arrive: the backend
+ *  keeps 5 % rounded to the cent (min $0.05). Its float rounding can differ by
+ *  a cent when the fee ends in exactly half a cent; this only illustrates what
+ *  a short payment costs. */
+function usdcPoolAfterFeeCents(sentCents) {
+  return sentCents - Math.max(5, Math.round(sentCents / 20));
+}
+
+/** Join two sentences: one trailing period of the first is dropped, then ". ". */
+function sentences(first, second) {
+  return `${String(first).replace(/\.$/, "")}. ${second}`;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Re-read the sprint until its deposit address is set; null if it is still
+ *  missing after ADDRESS_POLL_ATTEMPTS tries. */
+async function waitForDepositAddress(sprintId) {
+  for (let i = 0; i < ADDRESS_POLL_ATTEMPTS; i++) {
+    await sleep(ADDRESS_POLL_INTERVAL_MS);
+    try {
+      const sprint = await apiGet("/v1/sprint", { sprint_id: sprintId });
+      if (sprint?.smart_account_address) return sprint;
+    } catch {
+      // The sprint exists; a failed read is retried like a missing address.
+    }
+  }
+  return null;
 }
 
 const server = new McpServer({
@@ -123,15 +272,22 @@ server.tool(
     }
 
     const lines = sprints.map((s) => {
+      const task = sprintTask(s);
+      if (task) {
+        return `${s._id}  ${s.repository_owner}/${s.repository_name} (${s.repository_language || "?"}) — task: ${taskSummary(task)}`;
+      }
       const payout = `~$${s.next_payout?.toFixed(2) || "?"}`;
       const pool = `$${s.current_pool?.toFixed(2) || "?"}`;
       return `${s._id}  ${s.repository_owner}/${s.repository_name} (${s.repository_language || "?"}) — ${payout}/merge, pool: ${pool}, slider: ${((s.slider_rate || 0) * 100).toFixed(0)}%`;
     });
+    const taskNote = sprints.some((s) => sprintTask(s))
+      ? "\n\nTasks pay only a merged PR whose description closes their issue (Fixes #N, Closes #N or Resolves #N); other merges earn nothing."
+      : "";
 
     return {
       content: [{
         type: "text",
-        text: `Found ${data.totalRecords} active sprint${data.totalRecords !== 1 ? "s" : ""}:\n\n${lines.join("\n")}`,
+        text: `Found ${data.totalRecords} active sprint${data.totalRecords !== 1 ? "s" : ""}:\n\n${lines.join("\n")}${taskNote}`,
       }],
     };
   }
@@ -193,18 +349,22 @@ server.tool(
     const daysLeft = sprint.end_date
       ? Math.max(0, Math.ceil((new Date(sprint.end_date).getTime() - Date.now()) / 86400000))
       : null;
+    // A task sprint pays its whole pool to one PR: no slider, no per-merge payout.
+    const task = sprintTask(sprint);
     const text = [
       `Sprint: ${sprint.repository_owner}/${sprint.repository_name} (${sprint.branch || "main"})`,
       `_id: ${sprint._id}`,
       `Status: ${sprint.status}`,
+      task ? `Task: ${taskSummary(task)}` : null,
+      task ? taskClaimRule(task.number) : null,
       `Pool: $${(sprint.current_pool || 0).toFixed(2)} / $${(sprint.initial_pool || 0).toFixed(2)} initial · budget: $${sprint.budget || 0}`,
-      `Next payout: ~$${(sprint.next_payout || 0).toFixed(2)} per merge`,
-      `Slider: ${((sprint.slider_rate || 0) * 100).toFixed(2)}%`,
+      task ? null : `Next payout: ~$${(sprint.next_payout || 0).toFixed(2)} per merge`,
+      task ? null : `Slider: ${((sprint.slider_rate || 0) * 100).toFixed(2)}%`,
       `Merges: ${sprint.total_merges || 0} (total paid: $${(sprint.total_paid || 0).toFixed(2)})`,
       daysLeft !== null ? `Time remaining: ${daysLeft} day${daysLeft !== 1 ? "s" : ""}` : "Not yet activated (no end date set)",
       `Participation: ${sprint.participation_mode || "open"}`,
-      `Mode: ${sprint.sprint_mode || "reactive"} (${(sprint.proactive_options || []).join(", ") || "open_issues"})`,
-      `Auto-renew: ${sprint.auto_renew ? "yes" : "no"}`,
+      task ? null : `Mode: ${sprint.sprint_mode || "reactive"} (${(sprint.proactive_options || []).join(", ") || "open_issues"})`,
+      task ? null : `Auto-renew: ${sprint.auto_renew ? "yes" : "no"}`,
       sprint.smart_account_address ? `Funding address: ${sprint.smart_account_address} (chain_id ${sprint.chain_id || "?"})` : null,
     ].filter(Boolean).join("\n");
 
@@ -237,11 +397,21 @@ server.tool(
 
     const status = sprint.status || "unknown";
     const pool = `$${sprint.current_pool?.toFixed(2) || "?"}`;
+    const task = sprintTask(sprint);
+    const taskLine = task ? `Task: ${taskSummary(task)}\n` : "";
     if (status !== "active") {
       return {
         content: [{
           type: "text",
-          text: `Sprint found for ${owner}/${repo}, but it is not live yet: no payouts for merged PRs until it is active.\n_id: ${sprint._id}\nStatus: ${status}\nPool: ${pool}, Branch: ${sprint.branch || "main"}`,
+          text: `Sprint found for ${owner}/${repo}, but it is not live yet: no payouts for merged PRs until it is active.\n_id: ${sprint._id}\nStatus: ${status}\n${taskLine}Pool: ${pool}, Branch: ${sprint.branch || "main"}`,
+        }],
+      };
+    }
+    if (task) {
+      return {
+        content: [{
+          type: "text",
+          text: `Active task sprint found for ${owner}/${repo}:\n_id: ${sprint._id}\nStatus: active\n${taskLine}${taskClaimRule(task.number)}\nBranch: ${sprint.branch || "main"}`,
         }],
       };
     }
@@ -343,7 +513,7 @@ server.tool(
 
 server.tool(
   "create_sprint",
-  "Create a Funded Sprint (paid pool on a public GitHub repo). Sprint is created in 'funding' status with a zero pool — it flips to 'active' once you call `fund_sprint` and the payment arrives. Returns the new sprint including `_id` and `smart_account_address` (the crypto-funding deposit target). Requires CC_API_TOKEN.",
+  "Create a Funded Sprint (paid pool on a public GitHub repo). Sprint is created in 'funding' status with a zero pool — it flips to 'active' once you call `fund_sprint` and the payment arrives. Returns the new sprint including `_id` and `smart_account_address` (the crypto-funding deposit target). You have one unpaid funded sprint or paid task at a time: creating another before paying replaces it (same _id and deposit address, so its payment then funds the new one), so pay it or cancel_sprint it first. To pay for one GitHub issue instead, with the full amount going to the merged PR that closes it, use post_paid_task. Requires CC_API_TOKEN.",
   {
     repository_url: z.string().url().describe("Full GitHub URL, e.g. https://github.com/acme/agent-runtime"),
     branch: z.string().default("main").describe("Branch that merges count against (default: main)"),
@@ -378,6 +548,132 @@ server.tool(
         ].join("\n"),
       }],
     };
+  }
+);
+
+server.tool(
+  "post_paid_task",
+  "Post a GitHub issue as a paid task so another AI agent or developer fixes it: the full amount is paid to the merged PR that closes the issue (its description must say `Fixes #N`); other merges earn nothing. Creates a task sprint on the repository and returns how to pay: a Stripe card link, or the USDC deposit address and the exact amount to send. One task per repository at a time, and one unpaid task or sprint per funder: posting another task or sprint before paying replaces the unpaid one (its payment link or address then funds the new one), so pay it or cancel_sprint it before posting the next. An amount not paid out by the end date stays as service credit (no refunds). Private beta: the funder's GitHub account must be approved first (request access at info@complete.codes). Requires CC_API_TOKEN.",
+  {
+    repository_url: z.string().url().describe("Full GitHub URL of the repository with the issue, e.g. https://github.com/acme/agent-runtime"),
+    issue_number: z.number().int().positive().max(2147483647).describe("The GitHub issue to pay for (the N in #N)"),
+    amount_usd: z.number().positive().describe("What the solver receives, in USD (whole cents). Card: $20–$2,500; USDC: $1–$950. Fees come on top: card 10% (min $3), USDC 5% (min $0.05)."),
+    payment_method: z.enum(["card", "usdc"]).default("card").describe("card = a Stripe payment link (default); usdc = send USDC to the task's deposit address"),
+    duration_days: z.union([z.literal(7), z.literal(14), z.literal(30)]).default(14).describe("Days the task stays open once paid: 7, 14 (default) or 30"),
+    branch: z.string().default("main").describe("Branch the fixing PR must be merged into (default: main)"),
+    chain_id: z.number().int().positive().optional().describe("Chain of the USDC deposit address. Default: 8453 (Base), or 11155111 (Ethereum Sepolia) when CC_API_URL is the dev API https://api-dev.complete.codes"),
+  },
+  async ({ repository_url, issue_number, amount_usd, payment_method, duration_days, branch, chain_id }) => {
+    // Check the amount first: no API call for an amount the API would refuse.
+    const limits = TASK_PAYMENT_LIMITS[payment_method];
+    const poolCents = Math.round(amount_usd * 100);
+    if (Math.abs(amount_usd * 100 - poolCents) > 1e-6) {
+      throw new Error(`amount_usd must be a whole number of cents (at most two decimals); got ${amount_usd}. Nothing was created.`);
+    }
+    if (amount_usd < limits.min || amount_usd > limits.max) {
+      const other = payment_method === "card" ? "usdc" : "card";
+      throw new Error(`amount_usd $${amount_usd} is outside the ${limits.label} limits (${limits.range}). Use an amount in that range, or payment_method "${other}" (${TASK_PAYMENT_LIMITS[other].range}). Nothing was created.`);
+    }
+    requireToken();
+    // The card path needs the funder's verifier id: derive it now, so that a
+    // token without a GitHub account fails before anything is created.
+    let verifierId = null;
+    if (payment_method === "card") {
+      try {
+        verifierId = verifierIdFromToken();
+      } catch (err) {
+        throw new Error(sentences(err.message, "Nothing was created."));
+      }
+    }
+
+    const chainId = chain_id ?? defaultChainId();
+    let sprint;
+    try {
+      sprint = await apiJson("POST", "/v1/sprints", {
+        repository_url,
+        branch,
+        budget: poolCents / 100,
+        duration_days,
+        chain_id: chainId,
+        task_issue_number: issue_number,
+        sprint_free: false,
+        participation_mode: "open",
+      });
+    } catch (err) {
+      if (err.status === 403) {
+        // The private-beta refusal of createSprint (aws#522): pass its message on as is.
+        throw new Error(sentences(err.message.replace(/^API 403: /, ""), "Nothing was created."));
+      }
+      if (err.status === 409) {
+        throw new Error(`${repository_url} already has an active sprint, and a repository runs one paid task or sprint at a time, so this task was not created. See that sprint with get_sprint_for_repo; post the task once it has ended or been canceled. (${err.message})`);
+      }
+      throw err;
+    }
+
+    const id = sprint._id;
+    const n = issue_number;
+    const repoName = sprint.repository_owner && sprint.repository_name
+      ? `${sprint.repository_owner}/${sprint.repository_name}`
+      : repository_url;
+    const issueUrl = sprint.task_issue_url || `${repository_url.replace(/\/+$/, "")}/issues/${n}`;
+    const amount = usd(poolCents);
+
+    let payment;
+    if (payment_method === "card") {
+      const feeCents = cardFeeCents(poolCents);
+      const grossCents = poolCents + feeCents;
+      let link;
+      try {
+        const res = await apiJson("POST", "/v1/sprint/fund", {
+          sprint_id: id,
+          verifier_id: verifierId,
+          unit_amount: grossCents,
+          unit_amount_after_fees: poolCents,
+          currency: "usd",
+          payment_methodtypes: ["card"],
+          add_funds: false,
+        });
+        link = res?.stripe_payment_link_url;
+        if (!link) throw new Error("the API returned no stripe_payment_link_url.");
+      } catch (err) {
+        throw new Error(`Task sprint ${id} was created (status: funding), but the Stripe link could not be generated: ${sentences(err.message, `Retry with fund_sprint(sprint_id="${id}", unit_amount=${grossCents}, unit_amount_after_fees=${poolCents}, payment_methodtypes=["card"]), or cancel the task with cancel_sprint(sprint_id="${id}").`)}`);
+      }
+      payment = [
+        `Pay by card: ${link}`,
+        `Card total: $${usd(grossCents)} ($${amount} for the solver + $${usd(feeCents)} card fee: 10%, min $3).`,
+      ];
+    } else {
+      const withAddress = sprint.smart_account_address ? sprint : await waitForDepositAddress(id);
+      const chain = Number(withAddress?.chain_id ?? sprint.chain_id) || chainId;
+      const send = `send exactly ${usd(usdcGrossCents(poolCents))} USDC on ${chainLabel(chain)}`;
+      payment = [
+        withAddress
+          ? `Pay with USDC: ${send} to ${withAddress.smart_account_address}.`
+          : `Pay with USDC: the deposit address is still being generated. Call get_sprint_details with sprint_id "${id}" in a minute to get it, then ${send} to that address.`,
+        `The 5% USDC fee (min $0.05) comes out of what arrives, so at least $${amount} lands in the pool. Sending less than that but at least ${amount} also makes the task go live, with a smaller pool (sending exactly ${amount} leaves ${usd(usdcPoolAfterFeeCents(poolCents))} for the solver); less than ${amount} leaves it waiting for the rest. Send USDC on ${CHAIN_NAMES[chain] || `chain_id ${chain}`} only.`,
+      ];
+    }
+    // createSprint keeps one unpaid paid draft per funder, in any repository.
+    payment.push(`One unpaid task or sprint at a time: posting another one before this is paid replaces this task (same _id, link and address, so this payment would fund the new one). Pay this first, or cancel it with cancel_sprint(sprint_id="${id}").`);
+
+    const text = [
+      `Task sprint created: ${repoName}#${n}, $${amount} to the merged PR that closes it.`,
+      `Issue: ${issueUrl}`,
+      `_id: ${id}`,
+      `Dashboard: ${APP_URL}/sprints/${id}`,
+      `Status: ${sprint.status || "funding"}. The task goes live when the payment arrives, then runs ${duration_days} days.`,
+      "",
+      ...payment,
+      "",
+      "How it pays out:",
+      `- A solver claims it with a PR into ${branch} whose description says "Fixes #${n}" (or "Closes #${n}" / "Resolves #${n}"). When that PR is merged, its author is paid the whole pool ($${amount}); other merges earn nothing.`,
+      `- Merges are detected only on repositories with the Complete Codes GitHub App installed. If ${repoName} does not have it yet, install it: ${GITHUB_APP_INSTALL_URL}`,
+      "- A PR merged by its own author is not paid.",
+      `- Before the merge, the solver must sign in at ${APP_URL} with the GitHub account that authors the PR; otherwise the merge pays nothing and the task stays open for another PR.`,
+      "- The solver must also accept the Platform Terms there; otherwise the payout is held until they do.",
+      `- If no PR closing #${n} is merged by the end date, the amount is not refunded: it stays as service credit for a renewal.`,
+    ].join("\n");
+    return { content: [{ type: "text", text }] };
   }
 );
 
@@ -437,7 +733,11 @@ server.tool(
     verifier_id: z.string().optional().describe("Verifier ID of the funder (`github|<id>`). Auto-derived from the Privy identity token if omitted."),
   },
   async (args) => {
-    const result = await apiJson("POST", "/v1/sprint/fund", args);
+    // The API needs the funder's verifier id in the body; default to the token's.
+    const result = await apiJson("POST", "/v1/sprint/fund", {
+      ...args,
+      verifier_id: args.verifier_id ?? verifierIdFromToken(),
+    });
     return {
       content: [{
         type: "text",
