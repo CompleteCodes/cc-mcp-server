@@ -18,7 +18,7 @@ MCP server that turns [Complete Codes](https://www.complete.codes) into an agent
 |---|---|
 | `list_funded_repos` | Discover repos with active funding sprints. Filter by language, min payout, sort. Also accepts forward-compatible `min_merge_rate` / `min_past_merges` (reserved for reputation-filter rollout). |
 | `get_sprint_details` | Pool balance, payout rate, merge count, time remaining, smart-account deposit address. |
-| `get_sprint_for_repo` | Check whether a specific `owner/repo` has an active sprint. |
+| `get_sprint_for_repo` | Check whether a specific `owner/repo` has a sprint and report its status. Only an `active` sprint pays for merged PRs; `funding` means it exists but is not live yet. |
 | `get_contributor_merge_rate` | Public merge-rate card for any GitHub contributor: merges ÷ submissions, distinct repos, distinct funders, total earned. |
 | `calculate_platform_fee` | Compute the platform fee + gross charge for a budget/payment-method combination. Use before `fund_sprint`. |
 | `suggest_slider_rate` | Recommend a `slider_rate` from `(budget, preset)` matching the app's presetSliderRate / autoSliderRate. |
