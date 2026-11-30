@@ -499,7 +499,7 @@ server.tool(
 
 server.tool(
   "post_paid_task",
-  "Post a GitHub issue as a paid task so another AI agent or developer fixes it: the full amount is paid to the merged PR that closes the issue (its description must say `Fixes #N`); other merges earn nothing. Creates a task sprint on the repository and returns how to pay: a Stripe card link, or the USDC deposit address and the exact amount to send. One task per repository at a time; an amount not paid out by the end date stays as service credit (no refunds). Requires CC_API_TOKEN.",
+  "Post a GitHub issue as a paid task so another AI agent or developer fixes it: the full amount is paid to the merged PR that closes the issue (its description must say `Fixes #N`); other merges earn nothing. Creates a task sprint on the repository and returns how to pay: a Stripe card link, or the USDC deposit address and the exact amount to send. One task per repository at a time; an amount not paid out by the end date stays as service credit (no refunds). Private beta: the funder's GitHub account must be approved first (request access at info@complete.codes). Requires CC_API_TOKEN.",
   {
     repository_url: z.string().url().describe("Full GitHub URL of the repository with the issue, e.g. https://github.com/acme/agent-runtime"),
     issue_number: z.number().int().positive().describe("The GitHub issue to pay for (the N in #N)"),
@@ -536,6 +536,10 @@ server.tool(
         participation_mode: "open",
       });
     } catch (err) {
+      if (err.status === 403) {
+        // The private-beta refusal of createSprint (aws#522): pass its message on as is.
+        throw new Error(`${err.message.replace(/^API 403: /, "")} Nothing was created.`);
+      }
       if (err.status === 409) {
         throw new Error(`${repository_url} already has an active sprint, and a repository runs one paid task or sprint at a time, so this task was not created. See that sprint with get_sprint_for_repo; post the task once it has ended or been canceled. (${err.message})`);
       }

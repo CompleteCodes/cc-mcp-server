@@ -458,6 +458,7 @@ function taskApiRoutes() {
     "POST /v1/sprints": (url, body) => {
       const [, owner, name] = new URL(body.repository_url).pathname.split("/");
       if (name === "taken") return [409, { message: "A sprint is already active for this repository." }];
+      if (name === "closed-beta") return [403, { message: "Paid tasks are in private beta. Email info@complete.codes with your GitHub username to request access." }];
       const sprint = {
         _id: TASK_IDS[name] || "64b0000000000000000000c0",
         repository_owner: owner,
@@ -645,6 +646,14 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     expect(resp.result.isError).toBe(true);
     expect(textOf(resp)).toContain("amount_usd must be a whole number of cents");
     expect(api.requests.length).toBe(start);
+  });
+
+  test("403 (funder not in the paid-task beta) → the API's message, nothing funded", async () => {
+    const start = api.requests.length;
+    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/closed-beta", issue_number: 3, amount_usd: 50 });
+    expect(resp.result.isError).toBe(true);
+    expect(textOf(resp)).toBe("Paid tasks are in private beta. Email info@complete.codes with your GitHub username to request access. Nothing was created.");
+    expect(callsSince(api, start)).toEqual(["POST /v1/sprints"]);
   });
 
   test("409 (the repo already has an active sprint) → actionable error, nothing funded", async () => {
