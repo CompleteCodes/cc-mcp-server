@@ -15,12 +15,16 @@ import { dirname, resolve } from "node:path";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = resolve(__dirname, "..", "index.js");
 const PKG = JSON.parse(readFileSync(resolve(__dirname, "..", "package.json"), "utf8"));
+// Test-only preload (see the file): lets the server believe it talks to the
+// dev API while its requests go to the local mock.
+const REDIRECT_PRELOAD = resolve(__dirname, "redirect-dev-api.cjs");
 
 /** Spawn one MCP server per test file, do the initialize handshake, yield a
- *  `call(name, args)` helper that sends requests and resolves with the parsed
- *  JSON-RPC response. */
-function bootServer(env = {}) {
-  const proc = spawn("node", [SERVER_PATH], {
+ *  `call(name, args, timeoutMs?)` helper that sends requests and resolves with
+ *  the parsed JSON-RPC response. `nodeArgs` go before the script path (e.g. a
+ *  `--require` preload). */
+function bootServer(env = {}, { nodeArgs = [] } = {}) {
+  const proc = spawn("node", [...nodeArgs, SERVER_PATH], {
     env: { ...process.env, ...env, CC_API_TOKEN: env.CC_API_TOKEN ?? "" },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -47,7 +51,7 @@ function bootServer(env = {}) {
     }
   });
 
-  function request(method, params) {
+  function request(method, params, timeoutMs = 20000) {
     const id = nextId++;
     return new Promise((resolvePromise, reject) => {
       pending.set(id, resolvePromise);
@@ -61,7 +65,7 @@ function bootServer(env = {}) {
           pending.delete(id);
           reject(new Error(`Timed out waiting for ${method}(id=${id})`));
         }
-      }, 20000);
+      }, timeoutMs);
     });
   }
 
@@ -72,7 +76,7 @@ function bootServer(env = {}) {
       clientInfo: { name: "vitest", version: "1" },
     }),
     list: () => request("tools/list", {}),
-    call: (name, args = {}) => request("tools/call", { name, arguments: args }),
+    call: (name, args = {}, timeoutMs) => request("tools/call", { name, arguments: args }, timeoutMs),
     close: () => { proc.kill("SIGTERM"); },
   };
 }
@@ -115,9 +119,20 @@ describe("MCP server boots cleanly", () => {
       "get_sprint_details",
       "get_sprint_for_repo",
       "list_funded_repos",
+      "post_paid_task",
       "suggest_slider_rate",
       "update_sprint",
     ]);
+  });
+
+  test("post_paid_task asks for the issue and the amount; create_sprint points to it", async () => {
+    const { tools } = (await server.list()).result;
+    const task = tools.find((t) => t.name === "post_paid_task");
+    expect([...task.inputSchema.required].sort()).toEqual(["amount_usd", "issue_number", "repository_url"]);
+    expect(task.inputSchema.properties.payment_method).toMatchObject({ enum: ["card", "usdc"], default: "card" });
+    expect(task.inputSchema.properties.duration_days).toMatchObject({ default: 14 });
+    expect(task.description).toContain("Fixes #N");
+    expect(tools.find((t) => t.name === "create_sprint").description).toContain("use post_paid_task");
   });
 });
 
@@ -218,6 +233,7 @@ describe("authenticated tools surface an actionable error without CC_API_TOKEN",
     { name: "update_sprint",      args: { sprint_id: "deadbeefdeadbeefdeadbeef", slider_rate: 0.02 } },
     { name: "cancel_sprint",      args: { sprint_id: "deadbeefdeadbeefdeadbeef" } },
     { name: "fund_sprint",        args: { sprint_id: "deadbeefdeadbeefdeadbeef", unit_amount: 1000, unit_amount_after_fees: 900 } },
+    { name: "post_paid_task",     args: { repository_url: "https://github.com/a/b", issue_number: 1, amount_usd: 100 } },
     { name: "get_my_earnings",    args: {} },
     { name: "get_my_earnings_summary", args: {} },
   ])("$name → CC_API_TOKEN error", async ({ name, args }) => {
@@ -234,22 +250,31 @@ describe("authenticated tools surface an actionable error without CC_API_TOKEN",
 // ---------------------------------------------------------------------------
 
 /** Start a stand-in for the Complete Codes REST API on 127.0.0.1 (random
- *  port). `routes` maps "METHOD /path" to `(url) => [status, body]`; anything
- *  else gets a 404. Every request is recorded for assertions. */
+ *  port). `routes` maps "METHOD /path" to `(url, body) => [status, body]`,
+ *  where the second `body` is the parsed JSON request body (undefined when
+ *  empty); anything else gets a 404. Every request is recorded for assertions. */
 function startMockApi(routes) {
   const requests = [];
   const http = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
-    requests.push({
-      method: req.method,
-      path: url.pathname,
-      query: Object.fromEntries(url.searchParams),
-      authorization: req.headers.authorization,
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => { raw += chunk; });
+    req.on("end", () => {
+      let body;
+      try { body = raw ? JSON.parse(raw) : undefined; } catch { body = raw; }
+      requests.push({
+        method: req.method,
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams),
+        authorization: req.headers.authorization,
+        body,
+      });
+      const route = routes[`${req.method} ${url.pathname}`];
+      const [status, resBody] = route ? route(url, body) : [404, { message: "Not Found" }];
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(resBody));
     });
-    const route = routes[`${req.method} ${url.pathname}`];
-    const [status, body] = route ? route(url) : [404, { message: "Not Found" }];
-    res.writeHead(status, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(body));
   });
   return new Promise((resolveStart, rejectStart) => {
     http.once("error", rejectStart);
@@ -403,5 +428,378 @@ describe("an expired token gets the same actionable 401 on GET and write tools",
     expect(txt).toContain("privy:id_token");
     expect(txt).toContain("Original error: Unauthorized");
     expect(api.requests.at(-1).authorization).toBe(`Bearer ${DUMMY_TOKEN}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Paid tasks: post_paid_task, and task sprints in the read tools.
+// ---------------------------------------------------------------------------
+
+const STRIPE_LINK = "https://checkout.stripe.com/c/pay/cs_test_mock";
+const DEPOSIT_ADDRESS = "0x1111111111111111111111111111111111111111";
+const TASK_ARGS = { repository_url: "https://github.com/acme/widgets", issue_number: 42 };
+// Sprint ids the create mock assigns, by repository name. `slow` gets its
+// deposit address on the second poll, `no-address` never; the Stripe link
+// fails for `no-link`; `taken` already has an active sprint (409).
+const TASK_IDS = {
+  widgets: "64b0000000000000000000c1",
+  slow: "64b0000000000000000000c2",
+  "no-address": "64b0000000000000000000c3",
+  "no-link": "64b0000000000000000000c4",
+};
+
+/** Mock routes for post_paid_task. createSprint answers a task (aws#522) with
+ *  the stored doc: status `funding`, the task fields, `slider_rate: 1`, and a
+ *  deposit address that a backend Lambda may fill in a few seconds later. */
+function taskApiRoutes() {
+  const created = {};
+  const polls = {};
+  return {
+    "POST /v1/sprints": (url, body) => {
+      const [, owner, name] = new URL(body.repository_url).pathname.split("/");
+      if (name === "taken") return [409, { message: "A sprint is already active for this repository." }];
+      const sprint = {
+        _id: TASK_IDS[name] || "64b0000000000000000000c0",
+        repository_owner: owner,
+        repository_name: name,
+        branch: body.branch,
+        status: "funding",
+        budget: body.budget,
+        current_pool: 0,
+        duration_days: body.duration_days,
+        chain_id: body.chain_id,
+        slider_rate: 1,
+        auto_renew: false,
+        task_issue_number: body.task_issue_number,
+        task_issue_url: `https://github.com/${owner}/${name}/issues/${body.task_issue_number}`,
+        smart_account_address: name === "slow" || name === "no-address" ? null : DEPOSIT_ADDRESS,
+      };
+      created[sprint._id] = sprint;
+      return [200, sprint];
+    },
+    "GET /v1/sprint": (url) => {
+      const id = url.searchParams.get("sprint_id");
+      polls[id] = (polls[id] || 0) + 1;
+      const sprint = created[id];
+      if (!sprint) return [404, { message: "Sprint not found" }];
+      const filled = id === TASK_IDS.slow && polls[id] >= 2;
+      return [200, filled ? { ...sprint, smart_account_address: DEPOSIT_ADDRESS } : sprint];
+    },
+    "POST /v1/sprint/fund": (url, body) => (body.sprint_id === TASK_IDS["no-link"]
+      ? [500, { message: "Error processing the request." }]
+      : [200, { stripe_payment_link_url: STRIPE_LINK }]),
+  };
+}
+
+/** "METHOD /path" of every request the mock got since `start`. */
+const callsSince = (api, start) => api.requests.slice(start).map((r) => `${r.method} ${r.path}`);
+
+describe("post_paid_task posts a GitHub issue as a paid task", () => {
+  const DUMMY_TOKEN = "dummy";
+  let api, server;
+  beforeAll(async () => {
+    api = await startMockApi(taskApiRoutes());
+    server = bootServer({ CC_API_URL: api.url, CC_API_TOKEN: DUMMY_TOKEN });
+    await server.init();
+  });
+  afterAll(() => { server?.close(); api?.close(); });
+
+  test.each([
+    { amount_usd: 20, unit_amount: 2300 },     // card fee floor: $3
+    { amount_usd: 100, unit_amount: 11000 },   // 10 %
+    { amount_usd: 2500, unit_amount: 275000 }, // card maximum
+  ])("card $$amount_usd: exact create and fund bodies, Stripe link in the result", async ({ amount_usd, unit_amount }) => {
+    const start = api.requests.length;
+    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd });
+    expect(resp.result.isError).toBeFalsy();
+    expect(callsSince(api, start)).toEqual(["POST /v1/sprints", "POST /v1/sprint/fund"]);
+    const [create, fund] = api.requests.slice(start);
+    expect(create.body).toEqual({
+      repository_url: "https://github.com/acme/widgets",
+      branch: "main",
+      budget: amount_usd,
+      duration_days: 14,
+      chain_id: 8453,
+      task_issue_number: 42,
+      sprint_free: false,
+      participation_mode: "open",
+    });
+    expect(fund.body).toEqual({
+      sprint_id: TASK_IDS.widgets,
+      unit_amount,
+      unit_amount_after_fees: amount_usd * 100,
+      currency: "usd",
+      payment_methodtypes: ["card"],
+      add_funds: false,
+    });
+    expect(create.authorization).toBe(`Bearer ${DUMMY_TOKEN}`);
+    expect(fund.authorization).toBe(`Bearer ${DUMMY_TOKEN}`);
+    expect(textOf(resp)).toContain(`Pay by card: ${STRIPE_LINK}`);
+  });
+
+  test("the result says how the task pays out", async () => {
+    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 100, duration_days: 7, branch: "dev" });
+    expect(resp.result.isError).toBeFalsy();
+    expect(api.requests.at(-2).body).toMatchObject({ branch: "dev", duration_days: 7 });
+    const txt = textOf(resp);
+    expect(txt).toContain("Task sprint created: acme/widgets#42, $100.00 to the merged PR that closes it.");
+    expect(txt).toContain("Issue: https://github.com/acme/widgets/issues/42");
+    expect(txt).toContain(`_id: ${TASK_IDS.widgets}`);
+    expect(txt).toContain(`Dashboard: https://app.complete.codes/sprints/${TASK_IDS.widgets}`);
+    expect(txt).toContain("Status: funding. The task goes live when the payment arrives, then runs 7 days.");
+    expect(txt).toContain("Card total: $110.00 ($100.00 for the solver + $10.00 card fee: 10%, min $3).");
+    expect(txt).toContain('A solver claims it with a PR into dev whose description says "Fixes #42" (or "Closes #42" / "Resolves #42").');
+    expect(txt).toContain("its author is paid the whole pool ($100.00); other merges earn nothing.");
+    expect(txt).toContain("install it: https://github.com/apps/complete-codes/installations/new");
+    expect(txt).toContain("The solver must sign in at https://app.complete.codes with the GitHub account that authors the PR and accept the Platform Terms before the merge");
+    expect(txt).toContain("If no PR closing #42 is merged by the end date, the amount is not refunded: it stays as service credit for a renewal.");
+  });
+
+  test("card: Stripe link fails after creation → error names the sprint and the exact retry", async () => {
+    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/no-link", issue_number: 9, amount_usd: 100 });
+    expect(resp.result.isError).toBe(true);
+    const txt = textOf(resp);
+    expect(txt).toContain(`Task sprint ${TASK_IDS["no-link"]} was created (status: funding), but the Stripe link could not be generated: API 500: Error processing the request.`);
+    expect(txt).toContain(`fund_sprint(sprint_id="${TASK_IDS["no-link"]}", unit_amount=11000, unit_amount_after_fees=10000, payment_methodtypes=["card"])`);
+    expect(txt).toContain(`cancel_sprint(sprint_id="${TASK_IDS["no-link"]}")`);
+  });
+
+  test.each([
+    { amount_usd: 10, send: "10.53" },
+    { amount_usd: 1, send: "1.06" },
+    { amount_usd: 5, send: "5.27" },
+  ])("usdc $$amount_usd: send $send USDC to the deposit address, no Stripe call", async ({ amount_usd, send }) => {
+    const start = api.requests.length;
+    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd, payment_method: "usdc" });
+    expect(resp.result.isError).toBeFalsy();
+    expect(callsSince(api, start)).toEqual(["POST /v1/sprints"]);
+    expect(api.requests.at(-1).body).toMatchObject({ budget: amount_usd, chain_id: 8453, task_issue_number: 42 });
+    const txt = textOf(resp);
+    expect(txt).toContain(`Pay with USDC: send exactly ${send} USDC on Base (chain_id 8453) to ${DEPOSIT_ADDRESS}.`);
+    expect(txt).toContain(`so at least $${amount_usd.toFixed(2)} lands in the pool.`);
+  });
+
+  test("usdc: no deposit address at creation → polls GET /v1/sprint until it appears", async () => {
+    const start = api.requests.length;
+    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/slow", issue_number: 7, amount_usd: 10, payment_method: "usdc" });
+    expect(resp.result.isError).toBeFalsy();
+    expect(callsSince(api, start)).toEqual(["POST /v1/sprints", "GET /v1/sprint", "GET /v1/sprint"]);
+    expect(api.requests.at(-1).query).toEqual({ sprint_id: TASK_IDS.slow });
+    expect(textOf(resp)).toContain(`send exactly 10.53 USDC on Base (chain_id 8453) to ${DEPOSIT_ADDRESS}.`);
+  });
+
+  test("usdc: still no address after the poll → task created, call get_sprint_details in a minute", async () => {
+    const start = api.requests.length;
+    // Six polls three seconds apart: allow well over 18 s for this one call.
+    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/no-address", issue_number: 7, amount_usd: 10, payment_method: "usdc" }, 45000);
+    expect(resp.result.isError).toBeFalsy();
+    expect(callsSince(api, start)).toEqual(["POST /v1/sprints", ...Array(6).fill("GET /v1/sprint")]);
+    const txt = textOf(resp);
+    expect(txt).toContain(`_id: ${TASK_IDS["no-address"]}`);
+    expect(txt).toContain(`Call get_sprint_details with sprint_id "${TASK_IDS["no-address"]}" in a minute to get it, then send exactly 10.53 USDC on Base (chain_id 8453) to that address.`);
+  }, 60000);
+
+  test("usdc: the amount to send is the smallest whole-cent transfer that leaves the task amount in the pool", async () => {
+    // The conservative rule, in cents: the fee is 5 % of what arrives rounded
+    // UP to the cent, at least 5 cents; the rest lands in the pool.
+    const poolAfterFee = (g) => g - Math.max(5, Math.ceil((g * 5) / 100));
+    const amounts = new Set();
+    for (let c = 100; c <= 200; c++) amounts.add(c);     // $1.00–$2.00, every cent
+    for (let c = 94900; c <= 95000; c++) amounts.add(c); // up to the $950 maximum
+    let seed = 522;                                      // plus 100 fixed pseudo-random amounts
+    while (amounts.size < 302) {
+      seed = (seed * 48271) % 2147483647;
+      amounts.add(100 + (seed % 94901));
+    }
+    const list = [...amounts];
+    for (let i = 0; i < list.length; i += 25) {
+      await Promise.all(list.slice(i, i + 25).map(async (cents) => {
+        const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: cents / 100, payment_method: "usdc" });
+        const m = textOf(resp).match(/send exactly (\d+)\.(\d\d) USDC/);
+        expect(m, `no amount to send for $${cents / 100}`).not.toBeNull();
+        const g = Number(m[1]) * 100 + Number(m[2]);
+        expect(poolAfterFee(g), `sending ${g} cents leaves too little for ${cents}`).toBeGreaterThanOrEqual(cents);
+        expect(poolAfterFee(g - 1), `${g - 1} cents would already do for ${cents}`).toBeLessThan(cents);
+      }));
+    }
+  }, 120000);
+
+  test.each([
+    { payment_method: "card", amount_usd: 19.99, limits: "card limits ($20 to $2,500)" },
+    { payment_method: "card", amount_usd: 2500.01, limits: "card limits ($20 to $2,500)" },
+    { payment_method: "usdc", amount_usd: 0.99, limits: "USDC limits ($1 to $950)" },
+    { payment_method: "usdc", amount_usd: 950.01, limits: "USDC limits ($1 to $950)" },
+  ])("$payment_method $$amount_usd → outside the limits, no API call", async ({ payment_method, amount_usd, limits }) => {
+    const start = api.requests.length;
+    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd, payment_method });
+    expect(resp.result.isError).toBe(true);
+    const txt = textOf(resp);
+    expect(txt).toContain(`amount_usd $${amount_usd} is outside the ${limits}.`);
+    expect(txt).toContain("Nothing was created.");
+    expect(api.requests.length).toBe(start);
+  });
+
+  test("an amount with fractions of a cent → error, no API call", async () => {
+    const start = api.requests.length;
+    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 10.005, payment_method: "usdc" });
+    expect(resp.result.isError).toBe(true);
+    expect(textOf(resp)).toContain("amount_usd must be a whole number of cents");
+    expect(api.requests.length).toBe(start);
+  });
+
+  test("409 (the repo already has an active sprint) → actionable error, nothing funded", async () => {
+    const start = api.requests.length;
+    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/taken", issue_number: 3, amount_usd: 50 });
+    expect(resp.result.isError).toBe(true);
+    const txt = textOf(resp);
+    expect(txt).toContain("https://github.com/acme/taken already has an active sprint, and a repository runs one paid task or sprint at a time, so this task was not created.");
+    expect(txt).toContain("get_sprint_for_repo");
+    expect(txt).toContain("(API 409: A sprint is already active for this repository.)");
+    expect(callsSince(api, start)).toEqual(["POST /v1/sprints"]);
+  });
+});
+
+describe("post_paid_task picks the chain from the API host", () => {
+  let api, server;
+  beforeAll(async () => {
+    api = await startMockApi(taskApiRoutes());
+    // The server is configured for the dev API; the preload sends its requests to the mock.
+    server = bootServer(
+      { CC_API_URL: "https://api-dev.complete.codes", MOCK_API_URL: api.url, CC_API_TOKEN: "dummy" },
+      { nodeArgs: ["--require", REDIRECT_PRELOAD] },
+    );
+    await server.init();
+  });
+  afterAll(() => { server?.close(); api?.close(); });
+
+  test("dev API → Ethereum Sepolia (11155111) by default", async () => {
+    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 10, payment_method: "usdc" });
+    expect(resp.result.isError).toBeFalsy();
+    expect(api.requests.at(-1)).toMatchObject({ method: "POST", path: "/v1/sprints", body: { chain_id: 11155111 } });
+    expect(textOf(resp)).toContain(`send exactly 10.53 USDC on Ethereum Sepolia (chain_id 11155111) to ${DEPOSIT_ADDRESS}.`);
+  });
+
+  test("an explicit chain_id wins", async () => {
+    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 10, payment_method: "usdc", chain_id: 8453 });
+    expect(resp.result.isError).toBeFalsy();
+    expect(api.requests.at(-1)).toMatchObject({ path: "/v1/sprints", body: { chain_id: 8453 } });
+  });
+});
+
+// Read-tool fixtures. end_date is five days out (minus an hour, so the rounded
+// "days left" stays 5 while the test runs).
+const IN_5_DAYS = new Date(Date.now() + 5 * 86400000 - 3600000).toISOString();
+const NON_TASK_SPRINT = {
+  _id: "64b0000000000000000000d1", repository_owner: "acme", repository_name: "live", repository_language: "TypeScript",
+  status: "active", branch: "main", budget: 500, initial_pool: 500, current_pool: 500, next_payout: 8, slider_rate: 0.016,
+  total_merges: 3, total_paid: 24.39, end_date: IN_5_DAYS, participation_mode: "open", sprint_mode: "reactive",
+  proactive_options: ["open_issues"], auto_renew: false, smart_account_address: DEPOSIT_ADDRESS, chain_id: 8453,
+};
+const TASK_SPRINT = {
+  _id: "64b0000000000000000000d2", repository_owner: "acme", repository_name: "widgets", repository_language: "Rust",
+  status: "active", branch: "main", budget: 10, initial_pool: 10, current_pool: 10, next_payout: 10, slider_rate: 1,
+  total_merges: 0, total_paid: 0, end_date: IN_5_DAYS, participation_mode: "open", sprint_mode: "reactive",
+  proactive_options: ["open_issues"], auto_renew: false, smart_account_address: DEPOSIT_ADDRESS, chain_id: 8453,
+  task_issue_number: 42, task_issue_url: "https://github.com/acme/widgets/issues/42",
+};
+const FUNDING_TASK_SPRINT = {
+  _id: "64b0000000000000000000d3", repository_owner: "acme", repository_name: "gadgets", status: "funding", branch: "main",
+  budget: 25, current_pool: 0, slider_rate: 1, end_date: null,
+  task_issue_number: 7, task_issue_url: "https://github.com/acme/gadgets/issues/7",
+};
+const DISPLAY_SPRINTS = [NON_TASK_SPRINT, TASK_SPRINT, FUNDING_TASK_SPRINT];
+const DISPLAY_ROUTES = {
+  // language=TypeScript lists only the non-task sprint.
+  "GET /v1/sprints": (url) => {
+    const sprints = url.searchParams.get("language") === "TypeScript" ? [NON_TASK_SPRINT] : [NON_TASK_SPRINT, TASK_SPRINT];
+    return [200, { sprints, totalRecords: sprints.length, page: 1, totalPages: 1 }];
+  },
+  "GET /v1/sprint": (url) => {
+    const sprint = DISPLAY_SPRINTS.find((s) => s._id === url.searchParams.get("sprint_id"));
+    return sprint ? [200, sprint] : [404, { message: "Sprint not found" }];
+  },
+  "GET /v1/repos/sprint": (url) => {
+    const sprint = DISPLAY_SPRINTS.find((s) => s.repository_name === url.searchParams.get("repo"));
+    return sprint ? [200, sprint] : [404, { message: "No active sprint found" }];
+  },
+};
+const NON_TASK_LIST_LINE = "64b0000000000000000000d1  acme/live (TypeScript) — ~$8.00/merge, pool: $500.00, slider: 2%";
+const TASK_LINE = "Task: $10.00 for #42, paid to the merged PR that closes it: https://github.com/acme/widgets/issues/42";
+const TASK_CLAIM = "Only a merged PR whose description says Fixes #42 (or Closes #42 / Resolves #42) is paid; other merges earn nothing.";
+
+describe("read tools show task sprints as tasks", () => {
+  let api, server;
+  beforeAll(async () => {
+    api = await startMockApi(DISPLAY_ROUTES);
+    server = bootServer({ CC_API_URL: api.url });
+    await server.init();
+  });
+  afterAll(() => { server?.close(); api?.close(); });
+
+  test("non-task sprints render exactly as before", async () => {
+    expect(textOf(await server.call("list_funded_repos", { language: "TypeScript" }))).toBe(
+      `Found 1 active sprint:\n\n${NON_TASK_LIST_LINE}`,
+    );
+    expect(textOf(await server.call("get_sprint_details", { sprint_id: NON_TASK_SPRINT._id }))).toBe([
+      "Sprint: acme/live (main)",
+      "_id: 64b0000000000000000000d1",
+      "Status: active",
+      "Pool: $500.00 / $500.00 initial · budget: $500",
+      "Next payout: ~$8.00 per merge",
+      "Slider: 1.60%",
+      "Merges: 3 (total paid: $24.39)",
+      "Time remaining: 5 days",
+      "Participation: open",
+      "Mode: reactive (open_issues)",
+      "Auto-renew: no",
+      `Funding address: ${DEPOSIT_ADDRESS} (chain_id 8453)`,
+    ].join("\n"));
+    expect(textOf(await server.call("get_sprint_for_repo", { owner: "acme", repo: "live" }))).toBe(
+      "Active sprint found for acme/live:\n_id: 64b0000000000000000000d1\nStatus: active\nPayout: ~$8.00/merge, Pool: $500.00, Branch: main, Slider: 2%",
+    );
+  });
+
+  test("list_funded_repos: a task shows its amount, issue and who gets paid", async () => {
+    expect(textOf(await server.call("list_funded_repos", {}))).toBe([
+      "Found 2 active sprints:",
+      "",
+      NON_TASK_LIST_LINE,
+      "64b0000000000000000000d2  acme/widgets (Rust) — task: $10.00 for #42, paid to the merged PR that closes it: https://github.com/acme/widgets/issues/42",
+      "",
+      "Tasks pay only a merged PR whose description closes their issue (Fixes #N, Closes #N or Resolves #N); other merges earn nothing.",
+    ].join("\n"));
+  });
+
+  test("get_sprint_details: a task instead of slider and per-merge payout", async () => {
+    expect(textOf(await server.call("get_sprint_details", { sprint_id: TASK_SPRINT._id }))).toBe([
+      "Sprint: acme/widgets (main)",
+      "_id: 64b0000000000000000000d2",
+      "Status: active",
+      TASK_LINE,
+      TASK_CLAIM,
+      "Pool: $10.00 / $10.00 initial · budget: $10",
+      "Merges: 0 (total paid: $0.00)",
+      "Time remaining: 5 days",
+      "Participation: open",
+      `Funding address: ${DEPOSIT_ADDRESS} (chain_id 8453)`,
+    ].join("\n"));
+  });
+
+  test("get_sprint_for_repo: an active task, and a task still awaiting payment", async () => {
+    expect(textOf(await server.call("get_sprint_for_repo", { owner: "acme", repo: "widgets" }))).toBe([
+      "Active task sprint found for acme/widgets:",
+      "_id: 64b0000000000000000000d2",
+      "Status: active",
+      TASK_LINE,
+      TASK_CLAIM,
+      "Branch: main",
+    ].join("\n"));
+    expect(textOf(await server.call("get_sprint_for_repo", { owner: "acme", repo: "gadgets" }))).toBe([
+      "Sprint found for acme/gadgets, but it is not live yet: no payouts for merged PRs until it is active.",
+      "_id: 64b0000000000000000000d3",
+      "Status: funding",
+      "Task: $25.00 for #7, paid to the merged PR that closes it: https://github.com/acme/gadgets/issues/7",
+      "Pool: $0.00, Branch: main",
+    ].join("\n"));
   });
 });
