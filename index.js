@@ -1,10 +1,17 @@
 #!/usr/bin/env node
 
+import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-const API_BASE = process.env.CC_API_URL || "https://api.complete.codes/prod";
+// The reported server version comes from package.json (always part of the npm
+// tarball), so it cannot drift from the published package version.
+const { version: SERVER_VERSION } = createRequire(import.meta.url)("./package.json");
+
+// API root. Tool paths are absolute ("/v1/..."), so `new URL(path, API_BASE)`
+// drops any path in CC_API_URL: only its scheme, host and port are used.
+const API_BASE = process.env.CC_API_URL || "https://api.complete.codes";
 const API_TOKEN = process.env.CC_API_TOKEN; // Privy identity token (Bearer). Optional for read-only tools, required for write/authenticated tools.
 
 function authHeaders() {
@@ -23,6 +30,23 @@ function requireToken() {
   }
 }
 
+// Build the Error for a non-2xx API response. Shared by apiGet and apiJson so
+// every tool reports API failures the same way: `err.status` carries the HTTP
+// status, and a 401 always says how to refresh CC_API_TOKEN.
+async function apiError(res) {
+  const text = await res.text().catch(() => "");
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { parsed = null; }
+  const msg = parsed?.message || parsed?.error || text || res.statusText;
+  const err = new Error(
+    res.status === 401
+      ? `Authentication failed (401). Your CC_API_TOKEN is missing, expired, or invalid. Sign in at https://app.complete.codes and copy a fresh privy:id_token (Privy identity tokens expire after ~1h). Original error: ${msg}`
+      : `API ${res.status}: ${msg}`
+  );
+  err.status = res.status;
+  return err;
+}
+
 async function apiGet(path, params = {}, { authenticated = false } = {}) {
   const url = new URL(path, API_BASE);
   for (const [k, v] of Object.entries(params)) {
@@ -32,10 +56,7 @@ async function apiGet(path, params = {}, { authenticated = false } = {}) {
   }
   if (authenticated) requireToken();
   const res = await fetch(url.toString(), { headers: authHeaders() });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`API ${res.status}: ${body}`);
-  }
+  if (!res.ok) throw await apiError(res);
   return res.json();
 }
 
@@ -50,22 +71,13 @@ async function apiJson(method, path, body = {}) {
     },
     body: JSON.stringify(body),
   });
-  if (!res.ok) {
-    const text = await res.text();
-    let parsed;
-    try { parsed = JSON.parse(text); } catch { parsed = null; }
-    const msg = parsed?.message || parsed?.error || text;
-    if (res.status === 401) {
-      throw new Error(`Authentication failed (401). Your CC_API_TOKEN is missing, expired, or invalid. Sign in at https://app.complete.codes and copy a fresh privy:id_token (Privy identity tokens expire after ~1h). Original error: ${msg}`);
-    }
-    throw new Error(`API ${res.status}: ${msg}`);
-  }
+  if (!res.ok) throw await apiError(res);
   return res.json();
 }
 
 const server = new McpServer({
   name: "complete-codes",
-  version: "1.1.0",
+  version: SERVER_VERSION,
 });
 
 // ============================================================================
@@ -96,7 +108,16 @@ server.tool(
 
     const sprints = data.sprints || [];
     if (sprints.length === 0) {
-      return { content: [{ type: "text", text: "No active sprints found matching your criteria." }] };
+      const filtered = [language, min_payout, min_merge_rate, min_past_merges]
+        .some((v) => v !== undefined && v !== null && v !== "");
+      return {
+        content: [{
+          type: "text",
+          text: filtered
+            ? "No active funded sprints match your filters right now. Try broader filters, check again later, or use get_sprint_for_repo for a specific repository."
+            : "No active funded sprints right now. Check again later, or use get_sprint_for_repo for a specific repository.",
+        }],
+      };
     }
 
     const lines = sprints.map((s) => {
@@ -191,25 +212,44 @@ server.tool(
 
 server.tool(
   "get_sprint_for_repo",
-  "Find the active funding sprint for a specific GitHub repository. Use this to check if a repo has money available for merged PRs.",
+  "Find the current funding sprint for a specific GitHub repository and report its status. Only an `active` sprint pays for merged PRs; a `funding` sprint exists but is not live yet. Use this to check if a repo has money available for merged PRs.",
   {
     owner: z.string().describe("GitHub repository owner (e.g. 'acme')"),
     repo: z.string().describe("GitHub repository name (e.g. 'agent-runtime')"),
   },
   async ({ owner, repo }) => {
+    let sprint;
     try {
-      const sprint = await apiGet("/v1/repos/sprint", { owner, repo });
-      const payout = `~$${sprint.next_payout?.toFixed(2) || "?"}`;
-      const pool = `$${sprint.current_pool?.toFixed(2) || "?"}`;
+      sprint = await apiGet("/v1/repos/sprint", { owner, repo });
+    } catch (err) {
+      // 404 is the API's "no active or funding sprint for this repo" answer.
+      // Anything else (network failure, 5xx, ...) is an error, not "no sprint".
+      if (err.status === 404) {
+        return { content: [{ type: "text", text: `No sprint found for ${owner}/${repo}.` }] };
+      }
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Could not look up the sprint for ${owner}/${repo}: ${err.message}` }],
+      };
+    }
+
+    const status = sprint.status || "unknown";
+    const pool = `$${sprint.current_pool?.toFixed(2) || "?"}`;
+    if (status !== "active") {
       return {
         content: [{
           type: "text",
-          text: `Active sprint found for ${owner}/${repo}:\n_id: ${sprint._id}\nPayout: ${payout}/merge, Pool: ${pool}, Branch: ${sprint.branch || "main"}, Slider: ${((sprint.slider_rate || 0) * 100).toFixed(0)}%`,
+          text: `Sprint found for ${owner}/${repo}, but it is not live yet: no payouts for merged PRs until it is active.\n_id: ${sprint._id}\nStatus: ${status}\nPool: ${pool}, Branch: ${sprint.branch || "main"}`,
         }],
       };
-    } catch {
-      return { content: [{ type: "text", text: `No active sprint found for ${owner}/${repo}.` }] };
     }
+    const payout = `~$${sprint.next_payout?.toFixed(2) || "?"}`;
+    return {
+      content: [{
+        type: "text",
+        text: `Active sprint found for ${owner}/${repo}:\n_id: ${sprint._id}\nStatus: active\nPayout: ${payout}/merge, Pool: ${pool}, Branch: ${sprint.branch || "main"}, Slider: ${((sprint.slider_rate || 0) * 100).toFixed(0)}%`,
+      }],
+    };
   }
 );
 
