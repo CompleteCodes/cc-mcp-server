@@ -132,7 +132,11 @@ describe("MCP server boots cleanly", () => {
     expect(task.inputSchema.properties.payment_method).toMatchObject({ enum: ["card", "usdc"], default: "card" });
     expect(task.inputSchema.properties.duration_days).toMatchObject({ default: 14 });
     expect(task.description).toContain("Fixes #N");
-    expect(tools.find((t) => t.name === "create_sprint").description).toContain("use post_paid_task");
+    expect(task.description).toContain("one unpaid task or sprint per funder");
+    expect(task.inputSchema.properties.issue_number).toMatchObject({ maximum: 2147483647 });
+    const createSprint = tools.find((t) => t.name === "create_sprint").description;
+    expect(createSprint).toContain("use post_paid_task");
+    expect(createSprint).toContain("one unpaid funded sprint or paid task at a time");
   });
 });
 
@@ -440,13 +444,35 @@ const DEPOSIT_ADDRESS = "0x1111111111111111111111111111111111111111";
 const TASK_ARGS = { repository_url: "https://github.com/acme/widgets", issue_number: 42 };
 // Sprint ids the create mock assigns, by repository name. `slow` gets its
 // deposit address on the second poll, `no-address` never; the Stripe link
-// fails for `no-link`; `taken` already has an active sprint (409).
+// fails for `no-link` and is missing for `empty-fund`; `taken` already has an
+// active sprint (409), `closed-beta` is refused (403), `expired` gets a 401.
 const TASK_IDS = {
   widgets: "64b0000000000000000000c1",
   slow: "64b0000000000000000000c2",
   "no-address": "64b0000000000000000000c3",
   "no-link": "64b0000000000000000000c4",
+  "empty-fund": "64b0000000000000000000c5",
 };
+
+/** A fake, unsigned Privy identity token. The server only decodes its payload
+ *  (the API verifies tokens), so a test can put any linked accounts in it. */
+function fakeIdentityToken(linkedAccounts) {
+  const part = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+  return [
+    part({ alg: "ES256", typ: "JWT" }),
+    part({ sub: "did:privy:test", linked_accounts: JSON.stringify(linkedAccounts) }),
+    "unsigned",
+  ].join(".");
+}
+const FUNDER_GITHUB_ID = "1234567";
+const FUNDER_VERIFIER_ID = `github|${FUNDER_GITHUB_ID}`;
+// A wallet first, so the server has to pick the github_oauth account.
+const FUNDER_TOKEN = fakeIdentityToken([
+  { type: "wallet", address: DEPOSIT_ADDRESS, chain_type: "ethereum", wallet_client_type: "privy" },
+  { type: "github_oauth", subject: FUNDER_GITHUB_ID, username: "funder" },
+]);
+const NO_GITHUB_TOKEN = fakeIdentityToken([{ type: "email", address: "funder@example.com" }]);
+const VERIFIER_ERROR = "CC_API_TOKEN is not a Privy identity token with a linked GitHub account";
 
 /** Mock routes for post_paid_task. createSprint answers a task (aws#522) with
  *  the stored doc: status `funding`, the task fields, `slider_rate: 1`, and a
@@ -458,6 +484,7 @@ function taskApiRoutes() {
     "POST /v1/sprints": (url, body) => {
       const [, owner, name] = new URL(body.repository_url).pathname.split("/");
       if (name === "taken") return [409, { message: "A sprint is already active for this repository." }];
+      if (name === "expired") return UNAUTHORIZED();
       if (name === "closed-beta") return [403, { message: "Paid tasks are in private beta. Email info@complete.codes with your GitHub username to request access." }];
       const sprint = {
         _id: TASK_IDS[name] || "64b0000000000000000000c0",
@@ -486,9 +513,16 @@ function taskApiRoutes() {
       const filled = id === TASK_IDS.slow && polls[id] >= 2;
       return [200, filled ? { ...sprint, smart_account_address: DEPOSIT_ADDRESS } : sprint];
     },
-    "POST /v1/sprint/fund": (url, body) => (body.sprint_id === TASK_IDS["no-link"]
-      ? [500, { message: "Error processing the request." }]
-      : [200, { stripe_payment_link_url: STRIPE_LINK }]),
+    "POST /v1/sprint/fund": (url, body) => {
+      // fundSprint (funding_rules.validate_funding_request) answers 400 without a usable verifier_id.
+      const verifierId = body?.verifier_id;
+      if (!(typeof verifierId === "string" && verifierId.trim() && verifierId.length <= 256)) {
+        return [400, { error: "'verifier_id' must be a non-empty string." }];
+      }
+      if (body.sprint_id === TASK_IDS["no-link"]) return [500, { message: "Error processing the request." }];
+      if (body.sprint_id === TASK_IDS["empty-fund"]) return [200, {}];
+      return [200, { stripe_payment_link_url: STRIPE_LINK }];
+    },
   };
 }
 
@@ -496,11 +530,10 @@ function taskApiRoutes() {
 const callsSince = (api, start) => api.requests.slice(start).map((r) => `${r.method} ${r.path}`);
 
 describe("post_paid_task posts a GitHub issue as a paid task", () => {
-  const DUMMY_TOKEN = "dummy";
   let api, server;
   beforeAll(async () => {
     api = await startMockApi(taskApiRoutes());
-    server = bootServer({ CC_API_URL: api.url, CC_API_TOKEN: DUMMY_TOKEN });
+    server = bootServer({ CC_API_URL: api.url, CC_API_TOKEN: FUNDER_TOKEN });
     await server.init();
   });
   afterAll(() => { server?.close(); api?.close(); });
@@ -508,8 +541,9 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
   test.each([
     { amount_usd: 20, unit_amount: 2300 },     // card fee floor: $3
     { amount_usd: 100, unit_amount: 11000 },   // 10 %
+    { amount_usd: 40.15, unit_amount: 4417 },  // 10 % = $4.015, rounded half up like fundSprint
     { amount_usd: 2500, unit_amount: 275000 }, // card maximum
-  ])("card $$amount_usd: exact create and fund bodies, Stripe link in the result", async ({ amount_usd, unit_amount }) => {
+  ])("card $amount_usd USD: exact create and fund bodies, Stripe link in the result", async ({ amount_usd, unit_amount }) => {
     const start = api.requests.length;
     const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd });
     expect(resp.result.isError).toBeFalsy();
@@ -527,15 +561,25 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     });
     expect(fund.body).toEqual({
       sprint_id: TASK_IDS.widgets,
+      verifier_id: FUNDER_VERIFIER_ID,
       unit_amount,
-      unit_amount_after_fees: amount_usd * 100,
+      unit_amount_after_fees: Math.round(amount_usd * 100),
       currency: "usd",
       payment_methodtypes: ["card"],
       add_funds: false,
     });
-    expect(create.authorization).toBe(`Bearer ${DUMMY_TOKEN}`);
-    expect(fund.authorization).toBe(`Bearer ${DUMMY_TOKEN}`);
+    expect(create.authorization).toBe(`Bearer ${FUNDER_TOKEN}`);
+    expect(fund.authorization).toBe(`Bearer ${FUNDER_TOKEN}`);
     expect(textOf(resp)).toContain(`Pay by card: ${STRIPE_LINK}`);
+  });
+
+  test("an amount like 10.1 + 10.2 is sent as whole cents", async () => {
+    const start = api.requests.length;
+    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 10.1 + 10.2 });
+    expect(resp.result.isError).toBeFalsy();
+    const [create, fund] = api.requests.slice(start);
+    expect(create.body.budget).toBe(20.3);
+    expect(fund.body).toMatchObject({ unit_amount: 2330, unit_amount_after_fees: 2030 });
   });
 
   test("the result says how the task pays out", async () => {
@@ -552,7 +596,11 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     expect(txt).toContain('A solver claims it with a PR into dev whose description says "Fixes #42" (or "Closes #42" / "Resolves #42").');
     expect(txt).toContain("its author is paid the whole pool ($100.00); other merges earn nothing.");
     expect(txt).toContain("install it: https://github.com/apps/complete-codes/installations/new");
-    expect(txt).toContain("The solver must sign in at https://app.complete.codes with the GitHub account that authors the PR and accept the Platform Terms before the merge");
+    expect(txt).toContain("- A PR merged by its own author is not paid.");
+    expect(txt).toContain("- Before the merge, the solver must sign in at https://app.complete.codes with the GitHub account that authors the PR; otherwise the merge pays nothing and the task stays open for another PR.");
+    expect(txt).toContain("- The solver must also accept the Platform Terms there; otherwise the payout is held until they do.");
+    expect(txt).toContain(`One unpaid task or sprint at a time: posting another one before this is paid replaces this task (same _id, link and address, so this payment would fund the new one). Pay this first, or cancel it with cancel_sprint(sprint_id="${TASK_IDS.widgets}").`);
+    expect(txt).not.toContain("app-dev.complete.codes");
     expect(txt).toContain("If no PR closing #42 is merged by the end date, the amount is not refunded: it stays as service credit for a renewal.");
   });
 
@@ -565,11 +613,38 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     expect(txt).toContain(`cancel_sprint(sprint_id="${TASK_IDS["no-link"]}")`);
   });
 
+  test("card: fund answers without a link → same error and retry", async () => {
+    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/empty-fund", issue_number: 9, amount_usd: 100 });
+    expect(resp.result.isError).toBe(true);
+    expect(textOf(resp)).toContain(`Task sprint ${TASK_IDS["empty-fund"]} was created (status: funding), but the Stripe link could not be generated: the API returned no stripe_payment_link_url. Retry with fund_sprint(sprint_id="${TASK_IDS["empty-fund"]}"`);
+  });
+
+  test("401 from POST /v1/sprints → the token refresh hint", async () => {
+    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/expired", issue_number: 9, amount_usd: 100 });
+    expect(resp.result.isError).toBe(true);
+    const txt = textOf(resp);
+    expect(txt).toContain("Authentication failed (401)");
+    expect(txt).toContain("privy:id_token");
+  });
+
+  test("fund_sprint: verifier_id defaults to the token's GitHub account", async () => {
+    const resp = await server.call("fund_sprint", { sprint_id: TASK_IDS.widgets, unit_amount: 11000, unit_amount_after_fees: 10000 });
+    expect(resp.result.isError).toBeFalsy();
+    expect(api.requests.at(-1)).toMatchObject({ path: "/v1/sprint/fund", body: { sprint_id: TASK_IDS.widgets, verifier_id: FUNDER_VERIFIER_ID } });
+    expect(textOf(resp)).toContain(STRIPE_LINK);
+  });
+
+  test("fund_sprint: an explicit verifier_id is sent as given", async () => {
+    const resp = await server.call("fund_sprint", { sprint_id: TASK_IDS.widgets, unit_amount: 11000, unit_amount_after_fees: 10000, verifier_id: "github|42" });
+    expect(resp.result.isError).toBeFalsy();
+    expect(api.requests.at(-1).body.verifier_id).toBe("github|42");
+  });
+
   test.each([
-    { amount_usd: 10, send: "10.53" },
-    { amount_usd: 1, send: "1.06" },
-    { amount_usd: 5, send: "5.27" },
-  ])("usdc $$amount_usd: send $send USDC to the deposit address, no Stripe call", async ({ amount_usd, send }) => {
+    { amount_usd: 10, send: "10.53", short: "9.50" },
+    { amount_usd: 1, send: "1.06", short: "0.95" },
+    { amount_usd: 5, send: "5.27", short: "4.75" },
+  ])("usdc $amount_usd USD: send $send USDC to the deposit address, no Stripe call", async ({ amount_usd, send, short }) => {
     const start = api.requests.length;
     const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd, payment_method: "usdc" });
     expect(resp.result.isError).toBeFalsy();
@@ -578,6 +653,7 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     const txt = textOf(resp);
     expect(txt).toContain(`Pay with USDC: send exactly ${send} USDC on Base (chain_id 8453) to ${DEPOSIT_ADDRESS}.`);
     expect(txt).toContain(`so at least $${amount_usd.toFixed(2)} lands in the pool.`);
+    expect(txt).toContain(`Sending less still makes the task go live, with a smaller pool: sending just $${amount_usd.toFixed(2)} leaves $${short} for the solver.`);
   });
 
   test("usdc: no deposit address at creation → polls GET /v1/sprint until it appears", async () => {
@@ -630,7 +706,7 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     { payment_method: "card", amount_usd: 2500.01, limits: "card limits ($20 to $2,500)" },
     { payment_method: "usdc", amount_usd: 0.99, limits: "USDC limits ($1 to $950)" },
     { payment_method: "usdc", amount_usd: 950.01, limits: "USDC limits ($1 to $950)" },
-  ])("$payment_method $$amount_usd → outside the limits, no API call", async ({ payment_method, amount_usd, limits }) => {
+  ])("$payment_method $amount_usd USD → outside the limits, no API call", async ({ payment_method, amount_usd, limits }) => {
     const start = api.requests.length;
     const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd, payment_method });
     expect(resp.result.isError).toBe(true);
@@ -645,6 +721,14 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 10.005, payment_method: "usdc" });
     expect(resp.result.isError).toBe(true);
     expect(textOf(resp)).toContain("amount_usd must be a whole number of cents");
+    expect(api.requests.length).toBe(start);
+  });
+
+  test("issue_number above 2147483647 → refused before any API call", async () => {
+    const start = api.requests.length;
+    const resp = await server.call("post_paid_task", { ...TASK_ARGS, issue_number: 2147483648, amount_usd: 100 });
+    expect(resp.error || resp.result?.isError).toBeTruthy();
+    expect(JSON.stringify(resp)).toContain("2147483647");
     expect(api.requests.length).toBe(start);
   });
 
@@ -668,13 +752,45 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
   });
 });
 
+describe("payment links need a GitHub account in CC_API_TOKEN", () => {
+  const TOKENS = { undecodable: "not-a-jwt", noGithub: NO_GITHUB_TOKEN };
+  const FUND_ARGS = { sprint_id: TASK_IDS.widgets, unit_amount: 11000, unit_amount_after_fees: 10000 };
+  let api;
+  const servers = {};
+  beforeAll(async () => {
+    api = await startMockApi(taskApiRoutes());
+    for (const [label, token] of Object.entries(TOKENS)) {
+      servers[label] = bootServer({ CC_API_URL: api.url, CC_API_TOKEN: token });
+    }
+    await Promise.all(Object.values(servers).map((s) => s.init()));
+  });
+  afterAll(() => { Object.values(servers).forEach((s) => s.close()); api?.close(); });
+
+  test.each([
+    { token: "undecodable", name: "post_paid_task", args: { ...TASK_ARGS, amount_usd: 100 } },
+    { token: "noGithub", name: "post_paid_task", args: { ...TASK_ARGS, amount_usd: 100 } },
+    { token: "undecodable", name: "fund_sprint", args: FUND_ARGS },
+    { token: "noGithub", name: "fund_sprint", args: FUND_ARGS },
+  ])("$name with a $token token → actionable error before any API call", async ({ token, name, args }) => {
+    const start = api.requests.length;
+    const resp = await servers[token].call(name, args);
+    expect(resp.result.isError).toBe(true);
+    const txt = textOf(resp);
+    expect(txt).toContain(VERIFIER_ERROR);
+    expect(txt).toContain("privy:id_token");
+    expect(txt).not.toContain(TOKENS[token]);
+    if (name === "post_paid_task") expect(txt).toMatch(/Nothing was created\.$/);
+    expect(api.requests.length).toBe(start);
+  });
+});
+
 describe("post_paid_task picks the chain from the API host", () => {
   let api, server;
   beforeAll(async () => {
     api = await startMockApi(taskApiRoutes());
     // The server is configured for the dev API; the preload sends its requests to the mock.
     server = bootServer(
-      { CC_API_URL: "https://api-dev.complete.codes", MOCK_API_URL: api.url, CC_API_TOKEN: "dummy" },
+      { CC_API_URL: "https://api-dev.complete.codes", MOCK_API_URL: api.url, CC_API_TOKEN: FUNDER_TOKEN },
       { nodeArgs: ["--require", REDIRECT_PRELOAD] },
     );
     await server.init();
@@ -685,7 +801,12 @@ describe("post_paid_task picks the chain from the API host", () => {
     const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 10, payment_method: "usdc" });
     expect(resp.result.isError).toBeFalsy();
     expect(api.requests.at(-1)).toMatchObject({ method: "POST", path: "/v1/sprints", body: { chain_id: 11155111 } });
-    expect(textOf(resp)).toContain(`send exactly 10.53 USDC on Ethereum Sepolia (chain_id 11155111) to ${DEPOSIT_ADDRESS}.`);
+    const txt = textOf(resp);
+    expect(txt).toContain(`send exactly 10.53 USDC on Ethereum Sepolia (chain_id 11155111) to ${DEPOSIT_ADDRESS}.`);
+    // Links follow the API: the dev API's web app is app-dev.complete.codes.
+    expect(txt).toContain(`Dashboard: https://app-dev.complete.codes/sprints/${TASK_IDS.widgets}`);
+    expect(txt).toContain("sign in at https://app-dev.complete.codes with the GitHub account");
+    expect(txt).not.toContain("https://app.complete.codes");
   });
 
   test("an explicit chain_id wins", async () => {
@@ -716,7 +837,15 @@ const FUNDING_TASK_SPRINT = {
   budget: 25, current_pool: 0, slider_rate: 1, end_date: null,
   task_issue_number: 7, task_issue_url: "https://github.com/acme/gadgets/issues/7",
 };
-const DISPLAY_SPRINTS = [NON_TASK_SPRINT, TASK_SPRINT, FUNDING_TASK_SPRINT];
+// A finished USDC task: 10.53 USDC arrived (the budget), $10.00 went to the
+// pool (initial_pool) and was paid out.
+const DONE_USDC_TASK_SPRINT = {
+  _id: "64b0000000000000000000d4", repository_owner: "acme", repository_name: "done", status: "completed", branch: "main",
+  budget: 10.53, initial_pool: 10, current_pool: 0, total_merges: 1, total_paid: 10, slider_rate: 1,
+  end_date: new Date(Date.now() - 2 * 86400000).toISOString(), participation_mode: "open",
+  task_issue_number: 5, task_issue_url: "https://github.com/acme/done/issues/5",
+};
+const DISPLAY_SPRINTS = [NON_TASK_SPRINT, TASK_SPRINT, FUNDING_TASK_SPRINT, DONE_USDC_TASK_SPRINT];
 const DISPLAY_ROUTES = {
   // language=TypeScript lists only the non-task sprint.
   "GET /v1/sprints": (url) => {
@@ -791,6 +920,20 @@ describe("read tools show task sprints as tasks", () => {
       "Time remaining: 5 days",
       "Participation: open",
       `Funding address: ${DEPOSIT_ADDRESS} (chain_id 8453)`,
+    ].join("\n"));
+  });
+
+  test("get_sprint_details: a finished USDC task shows its amount, not the gross that arrived", async () => {
+    expect(textOf(await server.call("get_sprint_details", { sprint_id: DONE_USDC_TASK_SPRINT._id }))).toBe([
+      "Sprint: acme/done (main)",
+      "_id: 64b0000000000000000000d4",
+      "Status: completed",
+      "Task: $10.00 for #5, paid to the merged PR that closes it: https://github.com/acme/done/issues/5",
+      "Only a merged PR whose description says Fixes #5 (or Closes #5 / Resolves #5) is paid; other merges earn nothing.",
+      "Pool: $0.00 / $10.00 initial · budget: $10.53",
+      "Merges: 1 (total paid: $10.00)",
+      "Time remaining: 0 days",
+      "Participation: open",
     ].join("\n"));
   });
 

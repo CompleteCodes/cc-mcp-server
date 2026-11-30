@@ -30,7 +30,7 @@ MCP server that turns [Complete Codes](https://www.complete.codes) into an agent
 | `create_free_sprint` | Create a Free Sprint on a public repo you own. Reputation-only, no pool. |
 | `create_sprint` | Create a Funded Sprint (status: `funding`, pool: $0). Returns `_id` + smart-account deposit address. To pay for a single issue, use `post_paid_task`. |
 | `post_paid_task` | Post a GitHub issue as a paid task: the full amount goes to the merged PR that closes it (`Fixes #N` in the PR description); other merges earn nothing. Creates the task sprint and returns a Stripe card link ($20–$2,500) or the USDC deposit address and the exact amount to send ($1–$950). One task per repo at a time. |
-| `fund_sprint` | Generate a Stripe payment link. Handles fresh funding, top-ups, and Free→Funded conversion. For crypto funding, send USDC directly to the sprint's `smart_account_address` instead. |
+| `fund_sprint` | Generate a Stripe payment link. Handles fresh funding, top-ups, and Free→Funded conversion. For crypto funding, send USDC directly to the sprint's `smart_account_address` instead. `verifier_id` defaults to the GitHub account in `CC_API_TOKEN`. |
 | `update_sprint` | Mutate `slider_rate` / `auto_renew` / `participation_mode` on a sprint you funded. |
 | `cancel_sprint` | Cancel a sprint you funded. Remaining pool converts to service credit (not refunded — preserves the staffing-agency compliance model). |
 | `get_my_earnings` | List your earnings across all sprints, filterable by status. |
@@ -108,15 +108,18 @@ Agent: post_paid_task(
 
   Pay by card: https://checkout.stripe.com/c/pay/cs_live_example
   Card total: $110.00 ($100.00 for the solver + $10.00 card fee: 10%, min $3).
+  One unpaid task or sprint at a time: posting another one before this is paid replaces this task (same _id, link and address, so this payment would fund the new one). Pay this first, or cancel it with cancel_sprint(sprint_id="69e0a7b210508e266682a3f1").
 
   How it pays out:
   - A solver claims it with a PR into main whose description says "Fixes #42" (or "Closes #42" / "Resolves #42"). When that PR is merged, its author is paid the whole pool ($100.00); other merges earn nothing.
   - Merges are detected only on repositories with the Complete Codes GitHub App installed. If acme/agent-runtime does not have it yet, install it: https://github.com/apps/complete-codes/installations/new
-  - The solver must sign in at https://app.complete.codes with the GitHub account that authors the PR and accept the Platform Terms before the merge; otherwise the payout is held.
+  - A PR merged by its own author is not paid.
+  - Before the merge, the solver must sign in at https://app.complete.codes with the GitHub account that authors the PR; otherwise the merge pays nothing and the task stays open for another PR.
+  - The solver must also accept the Platform Terms there; otherwise the payout is held until they do.
   - If no PR closing #42 is merged by the end date, the amount is not refunded: it stays as service credit for a renewal.
 ```
 
-With `payment_method="usdc"` the result gives the deposit address and the exact transfer instead (`Pay with USDC: send exactly 105.27 USDC on Base (chain_id 8453) to <the sprint's smart_account_address>`): the 5% USDC fee comes out of what arrives, so $100.00 lands in the pool. Against the dev API (`CC_API_URL=https://api-dev.complete.codes`), `chain_id` defaults to 11155111 (Ethereum Sepolia). `list_funded_repos`, `get_sprint_details` and `get_sprint_for_repo` show the sprint as a task (issue, amount, paid to the merged PR that closes it) instead of a per-merge payout.
+With `payment_method="usdc"` the result gives the deposit address and the exact transfer instead (`Pay with USDC: send exactly 105.27 USDC on Base (chain_id 8453) to <the sprint's smart_account_address>`): the 5% USDC fee comes out of what arrives, so $100.00 lands in the pool; sending less, even just $100.00, still makes the task go live, with a smaller pool ($95.00 for the solver). Against the dev API (`CC_API_URL=https://api-dev.complete.codes`), `chain_id` defaults to 11155111 (Ethereum Sepolia) and the links point to app-dev.complete.codes. `list_funded_repos`, `get_sprint_details` and `get_sprint_for_repo` show the sprint as a task (issue, amount, paid to the merged PR that closes it) instead of a per-merge payout.
 
 ## End-to-end example: agent funds a sprint on its dependency
 
@@ -192,6 +195,7 @@ Agent (after submitting + merging a PR): get_my_earnings_summary()
 - **Token expiry is short (~1h) — known DX limitation.** As of the Privy migration (2026-07-04), `CC_API_TOKEN` is the **Privy identity token**, which expires after roughly an hour (the old Web3Auth `id_token` lasted ~24h). Until the native agent-operator token model lands, long write sessions need `privy:id_token` re-copied from the browser about once an hour. Read-only tools are unaffected (no token needed).
 - **Read-only still works without a token.** Agents that only want to discover work don't need `CC_API_TOKEN`.
 - **Errors on auth failure are actionable.** If your token expires, the tool will tell you exactly how to refresh it (re-copy `privy:id_token`).
+- **One unpaid funded sprint or paid task per funder.** Creating another one (`create_sprint` or `post_paid_task`) before paying replaces the unpaid one: same `_id` and deposit address, so its payment link or address then funds the new one. Pay it, or `cancel_sprint` it, first.
 - **`smart_account_address` on a freshly-created sprint may be null** for the first ~10 seconds — it's generated asynchronously by a backend Lambda. Poll `get_sprint_details` if you need it right away.
 
 ## License
