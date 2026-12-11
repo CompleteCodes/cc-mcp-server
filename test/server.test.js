@@ -1158,10 +1158,17 @@ describe("a reserved bounty is shown as payout on hold", () => {
     expect(await forRepo("relisted")).toBe(RESERVED_FOR_REPO);
   });
 
-  test("no text for a reserved bounty invites a PR, names a reason, or says task", async () => {
+  test("no text for a reserved bounty invites a PR", async () => {
+    // The claim rule (Fixes #N ...), the promise to pay the merged PR, and any call to submit or claim.
+    for (const txt of [await details(RESERVED_BOUNTY), await forRepo("relisted")]) {
+      expect(txt).not.toMatch(/\b(fixes|closes|resolves) #\d|paid to the merged|earn nothing|\bsubmit|\bclaim|\bsolver/i);
+    }
+  });
+
+  test("a reserved bounty gets the hold line once, never 'not live yet', and no reason or task wording", async () => {
     for (const txt of [await details(RESERVED_BOUNTY), await forRepo("relisted")]) {
       expect(txt.split(ON_HOLD_LINE).length - 1, "the hold line appears once").toBe(1);
-      expect(txt).not.toMatch(/\b(fixes|closes|resolves) #\d|paid to the merged|earn nothing|\bsubmit|\bclaim|\bsolver|not live yet|until it is active/i);
+      expect(txt).not.toMatch(/not live yet|until it is active/i);
       expect(txt).not.toMatch(/\btasks?\b|\breasons?\b|\bbecause\b/i);
     }
   });
