@@ -1043,7 +1043,7 @@ describe("read tools show task sprints as bounties", () => {
 const ON_HOLD_LINE = "Payout on hold: a merged pull request closed this bounty; it pays nothing more unless the hold is released.";
 const RESERVED_BOUNTY = {
   _id: "64b0000000000000000000e1", repository_owner: "acme", repository_name: "held", repository_language: "Go",
-  status: "reserved", branch: "main", budget: 10, initial_pool: 10, current_pool: 0, total_merges: 1, total_paid: 0, slider_rate: 1,
+  status: "reserved", branch: "main", budget: 10, initial_pool: 10, current_pool: 10, total_merges: 1, total_paid: 0, slider_rate: 1,
   end_date: IN_5_DAYS, participation_mode: "open", sprint_mode: "reactive", proactive_options: ["open_issues"], auto_renew: false,
   smart_account_address: DEPOSIT_ADDRESS, chain_id: 8453,
   task_issue_number: 42, task_issue_url: "https://github.com/acme/held/issues/42",
@@ -1102,10 +1102,8 @@ const RESERVED_DETAILS = [
   "Status: reserved",
   ON_HOLD_LINE,
   "Bounty: $10.00 for #42: https://github.com/acme/held/issues/42",
-  "Pool: $0.00 / $10.00 initial · budget: $10",
+  "Pool: $10.00 / $10.00 initial · budget: $10",
   "Merges: 1 (total paid: $0.00)",
-  "Time remaining: 5 days",
-  "Participation: open",
   `Funding address: ${DEPOSIT_ADDRESS} (chain_id 8453)`,
 ].join("\n");
 const RESERVED_FOR_REPO = [
@@ -1114,7 +1112,7 @@ const RESERVED_FOR_REPO = [
   "Status: reserved",
   ON_HOLD_LINE,
   "Bounty: $10.00 for #42: https://github.com/acme/held/issues/42",
-  "Pool: $0.00, Branch: main",
+  "Pool: $10.00, Branch: main",
 ].join("\n");
 
 const RESERVED_ROUTES = {
@@ -1169,7 +1167,7 @@ describe("a reserved bounty is shown as payout on hold", () => {
     for (const txt of [await details(RESERVED_BOUNTY), await forRepo("relisted")]) {
       expect(txt.split(ON_HOLD_LINE).length - 1, "the hold line appears once").toBe(1);
       expect(txt).not.toMatch(/not live yet|until it is active/i);
-      expect(txt).not.toMatch(/\btasks?\b|\breasons?\b|\bbecause\b/i);
+      expect(txt).not.toMatch(/\btasks?\b|\breasons?\b|\bbecause\b|\bofac\b|sanction|\btax\b|\bw-?[89]\b|\btos\b|\bterms\b|compliance|\bkyc\b|\bscreen|time remaining|participation/i);
     }
   });
 
