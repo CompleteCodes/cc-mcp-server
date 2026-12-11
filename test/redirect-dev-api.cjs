@@ -1,6 +1,6 @@
 // Test-only preload for index.js (`node --require ./test/redirect-dev-api.cjs index.js`).
 //
-// Some defaults depend on the API host (post_paid_task picks Ethereum Sepolia
+// Some defaults depend on the API host (post_bounty picks Ethereum Sepolia
 // when CC_API_URL is the dev API). To test that without any real network call,
 // the server runs with CC_API_URL=https://api-dev.complete.codes and this
 // preload sends its requests for that origin to the local mock API in

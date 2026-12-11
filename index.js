@@ -116,17 +116,20 @@ async function apiJson(method, path, body = {}) {
 }
 
 // ============================================================================
-// PAID TASKS
+// BOUNTIES
 // ============================================================================
-// A task sprint (created by post_paid_task) pays its whole pool to the one
-// merged PR whose description closes the task's GitHub issue (`Fixes #N`,
-// `Closes #N`, `Resolves #N`); other merges earn nothing. The API marks it with
-// `task_issue_number` and `task_issue_url` (CompleteCodes/aws#522).
+// A bounty (created by post_bounty) is a task sprint on the API side: it pays
+// its whole pool to the one merged PR whose description closes its GitHub
+// issue (`Fixes #N`, `Closes #N`, `Resolves #N`); other merges earn nothing.
+// The API marks it with `task_issue_number` and `task_issue_url`
+// (CompleteCodes/aws#522). Customers know it as a Bounty (taskforce decision
+// 2026-12-10-bounties), so every text this server prints says "bounty"; only
+// the API fields and the internal names below keep "task".
 
 const GITHUB_APP_INSTALL_URL = "https://github.com/apps/complete-codes/installations/new";
 const CHAIN_NAMES = { 8453: "Base", 11155111: "Ethereum Sepolia" };
 
-// Task amounts (the pool, in USD) each payment method accepts.
+// Bounty amounts (the pool, in USD) each payment method accepts.
 const TASK_PAYMENT_LIMITS = {
   card: { label: "card", min: 20, max: 2500, range: "$20 to $2,500" },
   usdc: { label: "USDC", min: 1, max: 950, range: "$1 to $950" },
@@ -274,14 +277,14 @@ server.tool(
     const lines = sprints.map((s) => {
       const task = sprintTask(s);
       if (task) {
-        return `${s._id}  ${s.repository_owner}/${s.repository_name} (${s.repository_language || "?"}) — task: ${taskSummary(task)}`;
+        return `${s._id}  ${s.repository_owner}/${s.repository_name} (${s.repository_language || "?"}) — bounty: ${taskSummary(task)}`;
       }
       const payout = `~$${s.next_payout?.toFixed(2) || "?"}`;
       const pool = `$${s.current_pool?.toFixed(2) || "?"}`;
       return `${s._id}  ${s.repository_owner}/${s.repository_name} (${s.repository_language || "?"}) — ${payout}/merge, pool: ${pool}, slider: ${((s.slider_rate || 0) * 100).toFixed(0)}%`;
     });
     const taskNote = sprints.some((s) => sprintTask(s))
-      ? "\n\nTasks pay only a merged PR whose description closes their issue (Fixes #N, Closes #N or Resolves #N); other merges earn nothing."
+      ? "\n\nBounties pay only a merged PR whose description closes their issue (Fixes #N, Closes #N or Resolves #N); other merges earn nothing."
       : "";
 
     return {
@@ -349,13 +352,13 @@ server.tool(
     const daysLeft = sprint.end_date
       ? Math.max(0, Math.ceil((new Date(sprint.end_date).getTime() - Date.now()) / 86400000))
       : null;
-    // A task sprint pays its whole pool to one PR: no slider, no per-merge payout.
+    // A bounty pays its whole pool to one PR: no slider, no per-merge payout.
     const task = sprintTask(sprint);
     const text = [
       `Sprint: ${sprint.repository_owner}/${sprint.repository_name} (${sprint.branch || "main"})`,
       `_id: ${sprint._id}`,
       `Status: ${sprint.status}`,
-      task ? `Task: ${taskSummary(task)}` : null,
+      task ? `Bounty: ${taskSummary(task)}` : null,
       task ? taskClaimRule(task.number) : null,
       `Pool: $${(sprint.current_pool || 0).toFixed(2)} / $${(sprint.initial_pool || 0).toFixed(2)} initial · budget: $${sprint.budget || 0}`,
       task ? null : `Next payout: ~$${(sprint.next_payout || 0).toFixed(2)} per merge`,
@@ -398,7 +401,7 @@ server.tool(
     const status = sprint.status || "unknown";
     const pool = `$${sprint.current_pool?.toFixed(2) || "?"}`;
     const task = sprintTask(sprint);
-    const taskLine = task ? `Task: ${taskSummary(task)}\n` : "";
+    const taskLine = task ? `Bounty: ${taskSummary(task)}\n` : "";
     if (status !== "active") {
       return {
         content: [{
@@ -411,7 +414,7 @@ server.tool(
       return {
         content: [{
           type: "text",
-          text: `Active task sprint found for ${owner}/${repo}:\n_id: ${sprint._id}\nStatus: active\n${taskLine}${taskClaimRule(task.number)}\nBranch: ${sprint.branch || "main"}`,
+          text: `Active bounty found for ${owner}/${repo}:\n_id: ${sprint._id}\nStatus: active\n${taskLine}${taskClaimRule(task.number)}\nBranch: ${sprint.branch || "main"}`,
         }],
       };
     }
@@ -513,7 +516,7 @@ server.tool(
 
 server.tool(
   "create_sprint",
-  "Create a Funded Sprint (paid pool on a public GitHub repo). Sprint is created in 'funding' status with a zero pool — it flips to 'active' once you call `fund_sprint` and the payment arrives. Returns the new sprint including `_id` and `smart_account_address` (the crypto-funding deposit target). You have one unpaid funded sprint or paid task at a time: creating another before paying replaces it (same _id and deposit address, so its payment then funds the new one), so pay it or cancel_sprint it first. To pay for one GitHub issue instead, with the full amount going to the merged PR that closes it, use post_paid_task. Requires CC_API_TOKEN.",
+  "Create a Funded Sprint (paid pool on a public GitHub repo). Sprint is created in 'funding' status with a zero pool — it flips to 'active' once you call `fund_sprint` and the payment arrives. Returns the new sprint including `_id` and `smart_account_address` (the crypto-funding deposit target). To put a bounty on one GitHub issue instead, with the full amount going to the merged PR that closes it, use post_bounty. Requires CC_API_TOKEN.",
   {
     repository_url: z.string().url().describe("Full GitHub URL, e.g. https://github.com/acme/agent-runtime"),
     branch: z.string().default("main").describe("Branch that merges count against (default: main)"),
@@ -552,14 +555,14 @@ server.tool(
 );
 
 server.tool(
-  "post_paid_task",
-  "Post a GitHub issue as a paid task so another AI agent or developer fixes it: the full amount is paid to the merged PR that closes the issue (its description must say `Fixes #N`); other merges earn nothing. Creates a task sprint on the repository and returns how to pay: a Stripe card link, or the USDC deposit address and the exact amount to send. One task per repository at a time, and one unpaid task or sprint per funder: posting another task or sprint before paying replaces the unpaid one (its payment link or address then funds the new one), so pay it or cancel_sprint it before posting the next. An amount not paid out by the end date stays as service credit (no refunds). Private beta: the funder's GitHub account must be approved first (request access at info@complete.codes). Requires CC_API_TOKEN.",
+  "post_bounty",
+  "Post a bounty on a GitHub issue so another AI agent or developer fixes it: the full amount is paid to the merged PR that closes the issue (its description must say `Fixes #N`); other merges earn nothing. Creates the bounty on the repository and returns how to pay: a Stripe card link, or the USDC deposit address and the exact amount to send. One bounty or Sprint per repository at a time. An amount not paid out by the end date stays as service credit (no refunds). Private beta: the funder's GitHub account must be approved first (request access at info@complete.codes). Requires CC_API_TOKEN.",
   {
     repository_url: z.string().url().describe("Full GitHub URL of the repository with the issue, e.g. https://github.com/acme/agent-runtime"),
     issue_number: z.number().int().positive().max(2147483647).describe("The GitHub issue to pay for (the N in #N)"),
     amount_usd: z.number().positive().describe("What the solver receives, in USD (whole cents). Card: $20–$2,500; USDC: $1–$950. Fees come on top: card 10% (min $3), USDC 5% (min $0.05)."),
-    payment_method: z.enum(["card", "usdc"]).default("card").describe("card = a Stripe payment link (default); usdc = send USDC to the task's deposit address"),
-    duration_days: z.union([z.literal(7), z.literal(14), z.literal(30)]).default(14).describe("Days the task stays open once paid: 7, 14 (default) or 30"),
+    payment_method: z.enum(["card", "usdc"]).default("card").describe("card = a Stripe payment link (default); usdc = send USDC to the bounty's deposit address"),
+    duration_days: z.union([z.literal(7), z.literal(14), z.literal(30)]).default(14).describe("Days the bounty stays open once paid: 7, 14 (default) or 30"),
     branch: z.string().default("main").describe("Branch the fixing PR must be merged into (default: main)"),
     chain_id: z.number().int().positive().optional().describe("Chain of the USDC deposit address. Default: 8453 (Base), or 11155111 (Ethereum Sepolia) when CC_API_URL is the dev API https://api-dev.complete.codes"),
   },
@@ -605,7 +608,7 @@ server.tool(
         throw new Error(sentences(err.message.replace(/^API 403: /, ""), "Nothing was created."));
       }
       if (err.status === 409) {
-        throw new Error(`${repository_url} already has an active sprint, and a repository runs one paid task or sprint at a time, so this task was not created. See that sprint with get_sprint_for_repo; post the task once it has ended or been canceled. (${err.message})`);
+        throw new Error(`${repository_url} already has an active sprint, and a repository runs one bounty or Sprint at a time, so this bounty was not created. See that sprint with get_sprint_for_repo; post the bounty once it has ended or been canceled. (${err.message})`);
       }
       throw err;
     }
@@ -636,7 +639,7 @@ server.tool(
         link = res?.stripe_payment_link_url;
         if (!link) throw new Error("the API returned no stripe_payment_link_url.");
       } catch (err) {
-        throw new Error(`Task sprint ${id} was created (status: funding), but the Stripe link could not be generated: ${sentences(err.message, `Retry with fund_sprint(sprint_id="${id}", unit_amount=${grossCents}, unit_amount_after_fees=${poolCents}, payment_methodtypes=["card"]), or cancel the task with cancel_sprint(sprint_id="${id}").`)}`);
+        throw new Error(`Bounty ${id} was created (status: funding), but the Stripe link could not be generated: ${sentences(err.message, `Retry with fund_sprint(sprint_id="${id}", unit_amount=${grossCents}, unit_amount_after_fees=${poolCents}, payment_methodtypes=["card"]), or cancel the bounty with cancel_sprint(sprint_id="${id}").`)}`);
       }
       payment = [
         `Pay by card: ${link}`,
@@ -650,18 +653,16 @@ server.tool(
         withAddress
           ? `Pay with USDC: ${send} to ${withAddress.smart_account_address}.`
           : `Pay with USDC: the deposit address is still being generated. Call get_sprint_details with sprint_id "${id}" in a minute to get it, then ${send} to that address.`,
-        `The 5% USDC fee (min $0.05) comes out of what arrives, so at least $${amount} lands in the pool. Sending less than that but at least ${amount} also makes the task go live, with a smaller pool (sending exactly ${amount} leaves ${usd(usdcPoolAfterFeeCents(poolCents))} for the solver); less than ${amount} leaves it waiting for the rest. Send USDC on ${CHAIN_NAMES[chain] || `chain_id ${chain}`} only.`,
+        `The 5% USDC fee (min $0.05) comes out of what arrives, so at least $${amount} lands in the pool. Sending less than that but at least ${amount} also makes the bounty go live, with a smaller pool (sending exactly ${amount} leaves ${usd(usdcPoolAfterFeeCents(poolCents))} for the solver); less than ${amount} leaves it waiting for the rest. Send USDC on ${CHAIN_NAMES[chain] || `chain_id ${chain}`} only.`,
       ];
     }
-    // createSprint keeps one unpaid paid draft per funder, in any repository.
-    payment.push(`One unpaid task or sprint at a time: posting another one before this is paid replaces this task (same _id, link and address, so this payment would fund the new one). Pay this first, or cancel it with cancel_sprint(sprint_id="${id}").`);
 
     const text = [
-      `Task sprint created: ${repoName}#${n}, $${amount} to the merged PR that closes it.`,
+      `Bounty created: ${repoName}#${n}, $${amount} to the merged PR that closes it.`,
       `Issue: ${issueUrl}`,
       `_id: ${id}`,
       `Dashboard: ${APP_URL}/sprints/${id}`,
-      `Status: ${sprint.status || "funding"}. The task goes live when the payment arrives, then runs ${duration_days} days.`,
+      `Status: ${sprint.status || "funding"}. The bounty goes live when the payment arrives, then runs ${duration_days} days.`,
       "",
       ...payment,
       "",
@@ -669,7 +670,7 @@ server.tool(
       `- A solver claims it with a PR into ${branch} whose description says "Fixes #${n}" (or "Closes #${n}" / "Resolves #${n}"). When that PR is merged, its author is paid the whole pool ($${amount}); other merges earn nothing.`,
       `- Merges are detected only on repositories with the Complete Codes GitHub App installed. If ${repoName} does not have it yet, install it: ${GITHUB_APP_INSTALL_URL}`,
       "- A PR merged by its own author is not paid.",
-      `- Before the merge, the solver must sign in at ${APP_URL} with the GitHub account that authors the PR; otherwise the merge pays nothing and the task stays open for another PR.`,
+      `- Before the merge, the solver must sign in at ${APP_URL} with the GitHub account that authors the PR; otherwise the merge pays nothing and the bounty stays open for another PR.`,
       "- The solver must also accept the Platform Terms there; otherwise the payout is held until they do.",
       `- If no PR closing #${n} is merged by the end date, the amount is not refunded: it stays as service credit for a renewal.`,
     ].join("\n");

@@ -119,24 +119,40 @@ describe("MCP server boots cleanly", () => {
       "get_sprint_details",
       "get_sprint_for_repo",
       "list_funded_repos",
-      "post_paid_task",
+      "post_bounty",
       "suggest_slider_rate",
       "update_sprint",
     ]);
   });
 
-  test("post_paid_task asks for the issue and the amount; create_sprint points to it", async () => {
+  test("post_bounty asks for the issue and the amount; create_sprint points to it", async () => {
     const { tools } = (await server.list()).result;
-    const task = tools.find((t) => t.name === "post_paid_task");
+    const task = tools.find((t) => t.name === "post_bounty");
     expect([...task.inputSchema.required].sort()).toEqual(["amount_usd", "issue_number", "repository_url"]);
     expect(task.inputSchema.properties.payment_method).toMatchObject({ enum: ["card", "usdc"], default: "card" });
     expect(task.inputSchema.properties.duration_days).toMatchObject({ default: 14 });
     expect(task.description).toContain("Fixes #N");
-    expect(task.description).toContain("one unpaid task or sprint per funder");
+    expect(task.description).toContain("Post a bounty on a GitHub issue");
+    expect(task.description).toContain("One bounty or Sprint per repository at a time.");
+    expect(task.description).not.toMatch(/unpaid/i);
     expect(task.inputSchema.properties.issue_number).toMatchObject({ maximum: 2147483647 });
     const createSprint = tools.find((t) => t.name === "create_sprint").description;
-    expect(createSprint).toContain("use post_paid_task");
-    expect(createSprint).toContain("one unpaid funded sprint or paid task at a time");
+    expect(createSprint).toContain("use post_bounty");
+    expect(createSprint).not.toMatch(/unpaid/i);
+  });
+
+  test("no tool, schema or package field calls a bounty a task or warns about unpaid drafts", async () => {
+    const { tools } = (await server.list()).result;
+    for (const t of tools) {
+      expect(JSON.stringify(t), t.name).not.toMatch(/\btasks?\b|unpaid/i);
+    }
+    expect(PKG.description).toMatch(/\bbount(y|ies)\b/i);
+    expect(PKG.description).not.toMatch(/\btasks?\b/i);
+    expect(PKG.keywords).toContain("bounties");
+    // README.md ships in the npm package: it names post_bounty, never the old tool or the draft warning.
+    const readme = readFileSync(resolve(__dirname, "..", "README.md"), "utf8");
+    expect(readme).toContain("`post_bounty`");
+    expect(readme).not.toMatch(/paid[ _-]task|unpaid/i);
   });
 });
 
@@ -237,7 +253,7 @@ describe("authenticated tools surface an actionable error without CC_API_TOKEN",
     { name: "update_sprint",      args: { sprint_id: "deadbeefdeadbeefdeadbeef", slider_rate: 0.02 } },
     { name: "cancel_sprint",      args: { sprint_id: "deadbeefdeadbeefdeadbeef" } },
     { name: "fund_sprint",        args: { sprint_id: "deadbeefdeadbeefdeadbeef", unit_amount: 1000, unit_amount_after_fees: 900 } },
-    { name: "post_paid_task",     args: { repository_url: "https://github.com/a/b", issue_number: 1, amount_usd: 100 } },
+    { name: "post_bounty",     args: { repository_url: "https://github.com/a/b", issue_number: 1, amount_usd: 100 } },
     { name: "get_my_earnings",    args: {} },
     { name: "get_my_earnings_summary", args: {} },
   ])("$name → CC_API_TOKEN error", async ({ name, args }) => {
@@ -436,7 +452,7 @@ describe("an expired token gets the same actionable 401 on GET and write tools",
 });
 
 // ---------------------------------------------------------------------------
-// Paid tasks: post_paid_task, and task sprints in the read tools.
+// Bounties: post_bounty, and bounties (task sprints) in the read tools.
 // ---------------------------------------------------------------------------
 
 const STRIPE_LINK = "https://checkout.stripe.com/c/pay/cs_test_mock";
@@ -474,7 +490,7 @@ const FUNDER_TOKEN = fakeIdentityToken([
 const NO_GITHUB_TOKEN = fakeIdentityToken([{ type: "email", address: "funder@example.com" }]);
 const VERIFIER_ERROR = "CC_API_TOKEN is not a Privy identity token with a linked GitHub account";
 
-/** Mock routes for post_paid_task. createSprint answers a task (aws#522) with
+/** Mock routes for post_bounty. createSprint answers a task (aws#522) with
  *  the stored doc: status `funding`, the task fields, `slider_rate: 1`, and a
  *  deposit address that a backend Lambda may fill in a few seconds later. */
 function taskApiRoutes() {
@@ -485,7 +501,7 @@ function taskApiRoutes() {
       const [, owner, name] = new URL(body.repository_url).pathname.split("/");
       if (name === "taken") return [409, { message: "A sprint is already active for this repository." }];
       if (name === "expired") return UNAUTHORIZED();
-      if (name === "closed-beta") return [403, { message: "Paid tasks are in private beta. Email info@complete.codes with your GitHub username to request access." }];
+      if (name === "closed-beta") return [403, { message: "Bounties are in private beta. Email info@complete.codes with your GitHub username to request access." }];
       const sprint = {
         _id: TASK_IDS[name] || "64b0000000000000000000c0",
         repository_owner: owner,
@@ -529,7 +545,7 @@ function taskApiRoutes() {
 /** "METHOD /path" of every request the mock got since `start`. */
 const callsSince = (api, start) => api.requests.slice(start).map((r) => `${r.method} ${r.path}`);
 
-describe("post_paid_task posts a GitHub issue as a paid task", () => {
+describe("post_bounty posts a bounty on a GitHub issue", () => {
   let api, server;
   beforeAll(async () => {
     api = await startMockApi(taskApiRoutes());
@@ -545,7 +561,7 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     { amount_usd: 2500, unit_amount: 275000 }, // card maximum
   ])("card $amount_usd USD: exact create and fund bodies, Stripe link in the result", async ({ amount_usd, unit_amount }) => {
     const start = api.requests.length;
-    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd });
+    const resp = await server.call("post_bounty", { ...TASK_ARGS, amount_usd });
     expect(resp.result.isError).toBeFalsy();
     expect(callsSince(api, start)).toEqual(["POST /v1/sprints", "POST /v1/sprint/fund"]);
     const [create, fund] = api.requests.slice(start);
@@ -575,52 +591,71 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
 
   test("an amount like 10.1 + 10.2 is sent as whole cents", async () => {
     const start = api.requests.length;
-    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 10.1 + 10.2 });
+    const resp = await server.call("post_bounty", { ...TASK_ARGS, amount_usd: 10.1 + 10.2 });
     expect(resp.result.isError).toBeFalsy();
     const [create, fund] = api.requests.slice(start);
     expect(create.body.budget).toBe(20.3);
     expect(fund.body).toMatchObject({ unit_amount: 2330, unit_amount_after_fees: 2030 });
   });
 
-  test("the result says how the task pays out", async () => {
-    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 100, duration_days: 7, branch: "dev" });
+  test("the result says how the bounty pays out", async () => {
+    const resp = await server.call("post_bounty", { ...TASK_ARGS, amount_usd: 100, duration_days: 7, branch: "dev" });
     expect(resp.result.isError).toBeFalsy();
     expect(api.requests.at(-2).body).toMatchObject({ branch: "dev", duration_days: 7 });
     const txt = textOf(resp);
-    expect(txt).toContain("Task sprint created: acme/widgets#42, $100.00 to the merged PR that closes it.");
+    expect(txt).toContain("Bounty created: acme/widgets#42, $100.00 to the merged PR that closes it.");
     expect(txt).toContain("Issue: https://github.com/acme/widgets/issues/42");
     expect(txt).toContain(`_id: ${TASK_IDS.widgets}`);
     expect(txt).toContain(`Dashboard: https://app.complete.codes/sprints/${TASK_IDS.widgets}`);
-    expect(txt).toContain("Status: funding. The task goes live when the payment arrives, then runs 7 days.");
+    expect(txt).toContain("Status: funding. The bounty goes live when the payment arrives, then runs 7 days.");
     expect(txt).toContain("Card total: $110.00 ($100.00 for the solver + $10.00 card fee: 10%, min $3).");
     expect(txt).toContain('A solver claims it with a PR into dev whose description says "Fixes #42" (or "Closes #42" / "Resolves #42").');
     expect(txt).toContain("its author is paid the whole pool ($100.00); other merges earn nothing.");
     expect(txt).toContain("install it: https://github.com/apps/complete-codes/installations/new");
     expect(txt).toContain("- A PR merged by its own author is not paid.");
-    expect(txt).toContain("- Before the merge, the solver must sign in at https://app.complete.codes with the GitHub account that authors the PR; otherwise the merge pays nothing and the task stays open for another PR.");
+    expect(txt).toContain("- Before the merge, the solver must sign in at https://app.complete.codes with the GitHub account that authors the PR; otherwise the merge pays nothing and the bounty stays open for another PR.");
     expect(txt).toContain("- The solver must also accept the Platform Terms there; otherwise the payout is held until they do.");
-    expect(txt).toContain(`One unpaid task or sprint at a time: posting another one before this is paid replaces this task (same _id, link and address, so this payment would fund the new one). Pay this first, or cancel it with cancel_sprint(sprint_id="${TASK_IDS.widgets}").`);
+    expect(txt).not.toMatch(/unpaid|replaces/i);
+    expect(txt).not.toMatch(/\btasks?\b/i);
     expect(txt).not.toContain("app-dev.complete.codes");
     expect(txt).toContain("If no PR closing #42 is merged by the end date, the amount is not refunded: it stays as service credit for a renewal.");
   });
 
+  test("the README example is this tool's output (card, $100, 14 days)", async () => {
+    const readme = readFileSync(resolve(__dirname, "..", "README.md"), "utf8").split("\n");
+    const from = readme.findIndex((l) => l.startsWith("→ Bounty created: "));
+    expect(from).toBeGreaterThan(-1);
+    const shown = readme
+      .slice(from, from + readme.slice(from).indexOf("```"))
+      .map((l) => l.replace(/^(→ |  )/, ""))
+      .join("\n");
+    const resp = await server.call("post_bounty", { repository_url: "https://github.com/acme/agent-runtime", issue_number: 42, amount_usd: 100 });
+    expect(resp.result.isError).toBeFalsy();
+    // The README shows a made-up sprint id and payment link in place of the mock's.
+    const actual = textOf(resp)
+      .replaceAll("64b0000000000000000000c0", "69e0a7b210508e266682a3f1")
+      .replaceAll(STRIPE_LINK, "https://checkout.stripe.com/c/pay/cs_live_example");
+    expect(actual).toBe(shown);
+  });
+
   test("card: Stripe link fails after creation → error names the sprint and the exact retry", async () => {
-    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/no-link", issue_number: 9, amount_usd: 100 });
+    const resp = await server.call("post_bounty", { repository_url: "https://github.com/acme/no-link", issue_number: 9, amount_usd: 100 });
     expect(resp.result.isError).toBe(true);
     const txt = textOf(resp);
-    expect(txt).toContain(`Task sprint ${TASK_IDS["no-link"]} was created (status: funding), but the Stripe link could not be generated: API 500: Error processing the request.`);
+    expect(txt).toContain(`Bounty ${TASK_IDS["no-link"]} was created (status: funding), but the Stripe link could not be generated: API 500: Error processing the request.`);
     expect(txt).toContain(`fund_sprint(sprint_id="${TASK_IDS["no-link"]}", unit_amount=11000, unit_amount_after_fees=10000, payment_methodtypes=["card"])`);
-    expect(txt).toContain(`cancel_sprint(sprint_id="${TASK_IDS["no-link"]}")`);
+    expect(txt).toContain(`or cancel the bounty with cancel_sprint(sprint_id="${TASK_IDS["no-link"]}")`);
+    expect(txt).not.toMatch(/\btasks?\b/i);
   });
 
   test("card: fund answers without a link → same error and retry", async () => {
-    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/empty-fund", issue_number: 9, amount_usd: 100 });
+    const resp = await server.call("post_bounty", { repository_url: "https://github.com/acme/empty-fund", issue_number: 9, amount_usd: 100 });
     expect(resp.result.isError).toBe(true);
-    expect(textOf(resp)).toContain(`Task sprint ${TASK_IDS["empty-fund"]} was created (status: funding), but the Stripe link could not be generated: the API returned no stripe_payment_link_url. Retry with fund_sprint(sprint_id="${TASK_IDS["empty-fund"]}"`);
+    expect(textOf(resp)).toContain(`Bounty ${TASK_IDS["empty-fund"]} was created (status: funding), but the Stripe link could not be generated: the API returned no stripe_payment_link_url. Retry with fund_sprint(sprint_id="${TASK_IDS["empty-fund"]}"`);
   });
 
   test("401 from POST /v1/sprints → the token refresh hint", async () => {
-    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/expired", issue_number: 9, amount_usd: 100 });
+    const resp = await server.call("post_bounty", { repository_url: "https://github.com/acme/expired", issue_number: 9, amount_usd: 100 });
     expect(resp.result.isError).toBe(true);
     const txt = textOf(resp);
     expect(txt).toContain("Authentication failed (401)");
@@ -646,29 +681,30 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     { amount_usd: 5, send: "5.27", short: "4.75" },
   ])("usdc $amount_usd USD: send $send USDC to the deposit address, no Stripe call", async ({ amount_usd, send, short }) => {
     const start = api.requests.length;
-    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd, payment_method: "usdc" });
+    const resp = await server.call("post_bounty", { ...TASK_ARGS, amount_usd, payment_method: "usdc" });
     expect(resp.result.isError).toBeFalsy();
     expect(callsSince(api, start)).toEqual(["POST /v1/sprints"]);
     expect(api.requests.at(-1).body).toMatchObject({ budget: amount_usd, chain_id: 8453, task_issue_number: 42 });
     const txt = textOf(resp);
     expect(txt).toContain(`Pay with USDC: send exactly ${send} USDC on Base (chain_id 8453) to ${DEPOSIT_ADDRESS}.`);
     expect(txt).toContain(`so at least $${amount_usd.toFixed(2)} lands in the pool.`);
-    expect(txt).toContain(`Sending less than that but at least ${amount_usd.toFixed(2)} also makes the task go live, with a smaller pool (sending exactly ${amount_usd.toFixed(2)} leaves ${short} for the solver); less than ${amount_usd.toFixed(2)} leaves it waiting for the rest.`);
+    expect(txt).toContain(`Sending less than that but at least ${amount_usd.toFixed(2)} also makes the bounty go live, with a smaller pool (sending exactly ${amount_usd.toFixed(2)} leaves ${short} for the solver); less than ${amount_usd.toFixed(2)} leaves it waiting for the rest.`);
+    expect(txt).not.toMatch(/\btasks?\b|unpaid/i);
   });
 
   test("usdc: no deposit address at creation → polls GET /v1/sprint until it appears", async () => {
     const start = api.requests.length;
-    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/slow", issue_number: 7, amount_usd: 10, payment_method: "usdc" });
+    const resp = await server.call("post_bounty", { repository_url: "https://github.com/acme/slow", issue_number: 7, amount_usd: 10, payment_method: "usdc" });
     expect(resp.result.isError).toBeFalsy();
     expect(callsSince(api, start)).toEqual(["POST /v1/sprints", "GET /v1/sprint", "GET /v1/sprint"]);
     expect(api.requests.at(-1).query).toEqual({ sprint_id: TASK_IDS.slow });
     expect(textOf(resp)).toContain(`send exactly 10.53 USDC on Base (chain_id 8453) to ${DEPOSIT_ADDRESS}.`);
   });
 
-  test("usdc: still no address after the poll → task created, call get_sprint_details in a minute", async () => {
+  test("usdc: still no address after the poll → bounty created, call get_sprint_details in a minute", async () => {
     const start = api.requests.length;
     // Six polls three seconds apart: allow well over 18 s for this one call.
-    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/no-address", issue_number: 7, amount_usd: 10, payment_method: "usdc" }, 45000);
+    const resp = await server.call("post_bounty", { repository_url: "https://github.com/acme/no-address", issue_number: 7, amount_usd: 10, payment_method: "usdc" }, 45000);
     expect(resp.result.isError).toBeFalsy();
     expect(callsSince(api, start)).toEqual(["POST /v1/sprints", ...Array(6).fill("GET /v1/sprint")]);
     const txt = textOf(resp);
@@ -676,7 +712,7 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     expect(txt).toContain(`Call get_sprint_details with sprint_id "${TASK_IDS["no-address"]}" in a minute to get it, then send exactly 10.53 USDC on Base (chain_id 8453) to that address.`);
   }, 60000);
 
-  test("usdc: the amount to send is the smallest whole-cent transfer that leaves the task amount in the pool", async () => {
+  test("usdc: the amount to send is the smallest whole-cent transfer that leaves the bounty amount in the pool", async () => {
     // The conservative rule, in cents: the fee is 5 % of what arrives rounded
     // UP to the cent, at least 5 cents; the rest lands in the pool.
     const poolAfterFee = (g) => g - Math.max(5, Math.ceil((g * 5) / 100));
@@ -691,7 +727,7 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     const list = [...amounts];
     for (let i = 0; i < list.length; i += 25) {
       await Promise.all(list.slice(i, i + 25).map(async (cents) => {
-        const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: cents / 100, payment_method: "usdc" });
+        const resp = await server.call("post_bounty", { ...TASK_ARGS, amount_usd: cents / 100, payment_method: "usdc" });
         const m = textOf(resp).match(/send exactly (\d+)\.(\d\d) USDC/);
         expect(m, `no amount to send for $${cents / 100}`).not.toBeNull();
         const g = Number(m[1]) * 100 + Number(m[2]);
@@ -708,7 +744,7 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
     { payment_method: "usdc", amount_usd: 950.01, limits: "USDC limits ($1 to $950)" },
   ])("$payment_method $amount_usd USD → outside the limits, no API call", async ({ payment_method, amount_usd, limits }) => {
     const start = api.requests.length;
-    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd, payment_method });
+    const resp = await server.call("post_bounty", { ...TASK_ARGS, amount_usd, payment_method });
     expect(resp.result.isError).toBe(true);
     const txt = textOf(resp);
     expect(txt).toContain(`amount_usd $${amount_usd} is outside the ${limits}.`);
@@ -718,7 +754,7 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
 
   test("an amount with fractions of a cent → error, no API call", async () => {
     const start = api.requests.length;
-    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 10.005, payment_method: "usdc" });
+    const resp = await server.call("post_bounty", { ...TASK_ARGS, amount_usd: 10.005, payment_method: "usdc" });
     expect(resp.result.isError).toBe(true);
     expect(textOf(resp)).toContain("amount_usd must be a whole number of cents");
     expect(api.requests.length).toBe(start);
@@ -726,28 +762,30 @@ describe("post_paid_task posts a GitHub issue as a paid task", () => {
 
   test("issue_number above 2147483647 → refused before any API call", async () => {
     const start = api.requests.length;
-    const resp = await server.call("post_paid_task", { ...TASK_ARGS, issue_number: 2147483648, amount_usd: 100 });
+    const resp = await server.call("post_bounty", { ...TASK_ARGS, issue_number: 2147483648, amount_usd: 100 });
     expect(resp.error || resp.result?.isError).toBeTruthy();
     expect(JSON.stringify(resp)).toContain("2147483647");
     expect(api.requests.length).toBe(start);
   });
 
-  test("403 (funder not in the paid-task beta) → the API's message, nothing funded", async () => {
+  test("403 (funder not in the bounty beta) → the API's message, nothing funded", async () => {
     const start = api.requests.length;
-    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/closed-beta", issue_number: 3, amount_usd: 50 });
+    const resp = await server.call("post_bounty", { repository_url: "https://github.com/acme/closed-beta", issue_number: 3, amount_usd: 50 });
     expect(resp.result.isError).toBe(true);
-    expect(textOf(resp)).toBe("Paid tasks are in private beta. Email info@complete.codes with your GitHub username to request access. Nothing was created.");
+    expect(textOf(resp)).toBe("Bounties are in private beta. Email info@complete.codes with your GitHub username to request access. Nothing was created.");
     expect(callsSince(api, start)).toEqual(["POST /v1/sprints"]);
   });
 
   test("409 (the repo already has an active sprint) → actionable error, nothing funded", async () => {
     const start = api.requests.length;
-    const resp = await server.call("post_paid_task", { repository_url: "https://github.com/acme/taken", issue_number: 3, amount_usd: 50 });
+    const resp = await server.call("post_bounty", { repository_url: "https://github.com/acme/taken", issue_number: 3, amount_usd: 50 });
     expect(resp.result.isError).toBe(true);
     const txt = textOf(resp);
-    expect(txt).toContain("https://github.com/acme/taken already has an active sprint, and a repository runs one paid task or sprint at a time, so this task was not created.");
+    expect(txt).toContain("https://github.com/acme/taken already has an active sprint, and a repository runs one bounty or Sprint at a time, so this bounty was not created.");
     expect(txt).toContain("get_sprint_for_repo");
     expect(txt).toContain("(API 409: A sprint is already active for this repository.)");
+    expect(txt).toContain("post the bounty once it has ended or been canceled.");
+    expect(txt).not.toMatch(/\btasks?\b/i);
     expect(callsSince(api, start)).toEqual(["POST /v1/sprints"]);
   });
 });
@@ -767,8 +805,8 @@ describe("payment links need a GitHub account in CC_API_TOKEN", () => {
   afterAll(() => { Object.values(servers).forEach((s) => s.close()); api?.close(); });
 
   test.each([
-    { token: "undecodable", name: "post_paid_task", args: { ...TASK_ARGS, amount_usd: 100 } },
-    { token: "noGithub", name: "post_paid_task", args: { ...TASK_ARGS, amount_usd: 100 } },
+    { token: "undecodable", name: "post_bounty", args: { ...TASK_ARGS, amount_usd: 100 } },
+    { token: "noGithub", name: "post_bounty", args: { ...TASK_ARGS, amount_usd: 100 } },
     { token: "undecodable", name: "fund_sprint", args: FUND_ARGS },
     { token: "noGithub", name: "fund_sprint", args: FUND_ARGS },
   ])("$name with a $token token → actionable error before any API call", async ({ token, name, args }) => {
@@ -779,12 +817,12 @@ describe("payment links need a GitHub account in CC_API_TOKEN", () => {
     expect(txt).toContain(VERIFIER_ERROR);
     expect(txt).toContain("privy:id_token");
     expect(txt).not.toContain(TOKENS[token]);
-    if (name === "post_paid_task") expect(txt).toMatch(/Nothing was created\.$/);
+    if (name === "post_bounty") expect(txt).toMatch(/Nothing was created\.$/);
     expect(api.requests.length).toBe(start);
   });
 });
 
-describe("post_paid_task picks the chain from the API host", () => {
+describe("post_bounty picks the chain from the API host", () => {
   let api, server;
   beforeAll(async () => {
     api = await startMockApi(taskApiRoutes());
@@ -798,7 +836,7 @@ describe("post_paid_task picks the chain from the API host", () => {
   afterAll(() => { server?.close(); api?.close(); });
 
   test("dev API → Ethereum Sepolia (11155111) by default", async () => {
-    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 10, payment_method: "usdc" });
+    const resp = await server.call("post_bounty", { ...TASK_ARGS, amount_usd: 10, payment_method: "usdc" });
     expect(resp.result.isError).toBeFalsy();
     expect(api.requests.at(-1)).toMatchObject({ method: "POST", path: "/v1/sprints", body: { chain_id: 11155111 } });
     const txt = textOf(resp);
@@ -810,7 +848,7 @@ describe("post_paid_task picks the chain from the API host", () => {
   });
 
   test("an explicit chain_id wins", async () => {
-    const resp = await server.call("post_paid_task", { ...TASK_ARGS, amount_usd: 10, payment_method: "usdc", chain_id: 8453 });
+    const resp = await server.call("post_bounty", { ...TASK_ARGS, amount_usd: 10, payment_method: "usdc", chain_id: 8453 });
     expect(resp.result.isError).toBeFalsy();
     expect(api.requests.at(-1)).toMatchObject({ path: "/v1/sprints", body: { chain_id: 8453 } });
   });
@@ -862,10 +900,10 @@ const DISPLAY_ROUTES = {
   },
 };
 const NON_TASK_LIST_LINE = "64b0000000000000000000d1  acme/live (TypeScript) — ~$8.00/merge, pool: $500.00, slider: 2%";
-const TASK_LINE = "Task: $10.00 for #42, paid to the merged PR that closes it: https://github.com/acme/widgets/issues/42";
+const TASK_LINE = "Bounty: $10.00 for #42, paid to the merged PR that closes it: https://github.com/acme/widgets/issues/42";
 const TASK_CLAIM = "Only a merged PR whose description says Fixes #42 (or Closes #42 / Resolves #42) is paid; other merges earn nothing.";
 
-describe("read tools show task sprints as tasks", () => {
+describe("read tools show task sprints as bounties", () => {
   let api, server;
   beforeAll(async () => {
     api = await startMockApi(DISPLAY_ROUTES);
@@ -897,18 +935,18 @@ describe("read tools show task sprints as tasks", () => {
     );
   });
 
-  test("list_funded_repos: a task shows its amount, issue and who gets paid", async () => {
+  test("list_funded_repos: a bounty shows its amount, issue and who gets paid", async () => {
     expect(textOf(await server.call("list_funded_repos", {}))).toBe([
       "Found 2 active sprints:",
       "",
       NON_TASK_LIST_LINE,
-      "64b0000000000000000000d2  acme/widgets (Rust) — task: $10.00 for #42, paid to the merged PR that closes it: https://github.com/acme/widgets/issues/42",
+      "64b0000000000000000000d2  acme/widgets (Rust) — bounty: $10.00 for #42, paid to the merged PR that closes it: https://github.com/acme/widgets/issues/42",
       "",
-      "Tasks pay only a merged PR whose description closes their issue (Fixes #N, Closes #N or Resolves #N); other merges earn nothing.",
+      "Bounties pay only a merged PR whose description closes their issue (Fixes #N, Closes #N or Resolves #N); other merges earn nothing.",
     ].join("\n"));
   });
 
-  test("get_sprint_details: a task instead of slider and per-merge payout", async () => {
+  test("get_sprint_details: a bounty instead of slider and per-merge payout", async () => {
     expect(textOf(await server.call("get_sprint_details", { sprint_id: TASK_SPRINT._id }))).toBe([
       "Sprint: acme/widgets (main)",
       "_id: 64b0000000000000000000d2",
@@ -923,12 +961,12 @@ describe("read tools show task sprints as tasks", () => {
     ].join("\n"));
   });
 
-  test("get_sprint_details: a finished USDC task shows its amount, not the gross that arrived", async () => {
+  test("get_sprint_details: a finished USDC bounty shows its amount, not the gross that arrived", async () => {
     expect(textOf(await server.call("get_sprint_details", { sprint_id: DONE_USDC_TASK_SPRINT._id }))).toBe([
       "Sprint: acme/done (main)",
       "_id: 64b0000000000000000000d4",
       "Status: completed",
-      "Task: $10.00 for #5, paid to the merged PR that closes it: https://github.com/acme/done/issues/5",
+      "Bounty: $10.00 for #5, paid to the merged PR that closes it: https://github.com/acme/done/issues/5",
       "Only a merged PR whose description says Fixes #5 (or Closes #5 / Resolves #5) is paid; other merges earn nothing.",
       "Pool: $0.00 / $10.00 initial · budget: $10.53",
       "Merges: 1 (total paid: $10.00)",
@@ -937,9 +975,20 @@ describe("read tools show task sprints as tasks", () => {
     ].join("\n"));
   });
 
-  test("get_sprint_for_repo: an active task, and a task still awaiting payment", async () => {
+  test("a bounty's lines never say task", async () => {
+    const texts = [
+      await server.call("list_funded_repos", {}),
+      await server.call("get_sprint_details", { sprint_id: TASK_SPRINT._id }),
+      await server.call("get_sprint_details", { sprint_id: DONE_USDC_TASK_SPRINT._id }),
+      await server.call("get_sprint_for_repo", { owner: "acme", repo: "widgets" }),
+      await server.call("get_sprint_for_repo", { owner: "acme", repo: "gadgets" }),
+    ].map(textOf);
+    for (const txt of texts) expect(txt).not.toMatch(/\btasks?\b/i);
+  });
+
+  test("get_sprint_for_repo: an active bounty, and a bounty still awaiting payment", async () => {
     expect(textOf(await server.call("get_sprint_for_repo", { owner: "acme", repo: "widgets" }))).toBe([
-      "Active task sprint found for acme/widgets:",
+      "Active bounty found for acme/widgets:",
       "_id: 64b0000000000000000000d2",
       "Status: active",
       TASK_LINE,
@@ -950,7 +999,7 @@ describe("read tools show task sprints as tasks", () => {
       "Sprint found for acme/gadgets, but it is not live yet: no payouts for merged PRs until it is active.",
       "_id: 64b0000000000000000000d3",
       "Status: funding",
-      "Task: $25.00 for #7, paid to the merged PR that closes it: https://github.com/acme/gadgets/issues/7",
+      "Bounty: $25.00 for #7, paid to the merged PR that closes it: https://github.com/acme/gadgets/issues/7",
       "Pool: $0.00, Branch: main",
     ].join("\n"));
   });
