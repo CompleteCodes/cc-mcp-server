@@ -1033,3 +1033,171 @@ describe("read tools show task sprints as bounties", () => {
     ].join("\n"));
   });
 });
+
+// ---------------------------------------------------------------------------
+// A reserved bounty: its closing merge is held. The API (CompleteCodes/aws#533)
+// reports `status: "reserved"` and strips every reason and detail, so the read
+// tools say only what the status means and never invite a PR to it.
+// ---------------------------------------------------------------------------
+
+const ON_HOLD_LINE = "Payout on hold: a merged pull request closed this bounty; it pays nothing more unless the hold is released.";
+const RESERVED_BOUNTY = {
+  _id: "64b0000000000000000000e1", repository_owner: "acme", repository_name: "held", repository_language: "Go",
+  status: "reserved", branch: "main", budget: 10, initial_pool: 10, current_pool: 0, total_merges: 1, total_paid: 0, slider_rate: 1,
+  end_date: IN_5_DAYS, participation_mode: "open", sprint_mode: "reactive", proactive_options: ["open_issues"], auto_renew: false,
+  smart_account_address: DEPOSIT_ADDRESS, chain_id: 8453,
+  task_issue_number: 42, task_issue_url: "https://github.com/acme/held/issues/42",
+};
+// The hold line speaks of a bounty: a regular sprint with this status keeps today's text.
+const RESERVED_PLAIN_SPRINT = { ...NON_TASK_SPRINT, _id: "64b0000000000000000000e2", repository_name: "plain-held", status: "reserved" };
+
+// Every other status of a sprint (funding, active, then completed or canceled, plus the two states
+// of a renewal's successor), once as a regular sprint and once as a bounty.
+const OTHER_STATUSES = ["active", "funding", "completed", "canceled", "creating", "creation_failed"];
+const sprintId = (n) => `64b${String(n).padStart(21, "0")}`;
+const OTHER_STATUS_SPRINTS = OTHER_STATUSES.flatMap((status, i) => [
+  { ...NON_TASK_SPRINT, _id: sprintId(100 + 2 * i), repository_name: `plain-${status}`, status },
+  { ...TASK_SPRINT, _id: sprintId(101 + 2 * i), repository_name: `bounty-${status}`, status, task_issue_url: `https://github.com/acme/bounty-${status}/issues/42` },
+]);
+
+// What the read tools printed for those sprints before `reserved` existed, written out in full.
+const NOT_LIVE_YET = "but it is not live yet: no payouts for merged PRs until it is active.";
+const bountyLine = (s) => `Bounty: $10.00 for #42, paid to the merged PR that closes it: ${s.task_issue_url}`;
+const plainDetails = (s) => [
+  `Sprint: acme/${s.repository_name} (main)`,
+  `_id: ${s._id}`,
+  `Status: ${s.status}`,
+  "Pool: $500.00 / $500.00 initial · budget: $500",
+  "Next payout: ~$8.00 per merge",
+  "Slider: 1.60%",
+  "Merges: 3 (total paid: $24.39)",
+  "Time remaining: 5 days",
+  "Participation: open",
+  "Mode: reactive (open_issues)",
+  "Auto-renew: no",
+  `Funding address: ${DEPOSIT_ADDRESS} (chain_id 8453)`,
+].join("\n");
+const bountyDetails = (s) => [
+  `Sprint: acme/${s.repository_name} (main)`,
+  `_id: ${s._id}`,
+  `Status: ${s.status}`,
+  bountyLine(s),
+  TASK_CLAIM,
+  "Pool: $10.00 / $10.00 initial · budget: $10",
+  "Merges: 0 (total paid: $0.00)",
+  "Time remaining: 5 days",
+  "Participation: open",
+  `Funding address: ${DEPOSIT_ADDRESS} (chain_id 8453)`,
+].join("\n");
+const plainForRepo = (s) => s.status === "active"
+  ? `Active sprint found for acme/${s.repository_name}:\n_id: ${s._id}\nStatus: active\nPayout: ~$8.00/merge, Pool: $500.00, Branch: main, Slider: 2%`
+  : `Sprint found for acme/${s.repository_name}, ${NOT_LIVE_YET}\n_id: ${s._id}\nStatus: ${s.status}\nPool: $500.00, Branch: main`;
+const bountyForRepo = (s) => s.status === "active"
+  ? [`Active bounty found for acme/${s.repository_name}:`, `_id: ${s._id}`, "Status: active", bountyLine(s), TASK_CLAIM, "Branch: main"].join("\n")
+  : [`Bounty found for acme/${s.repository_name}, ${NOT_LIVE_YET}`, `_id: ${s._id}`, `Status: ${s.status}`, bountyLine(s), "Pool: $10.00, Branch: main"].join("\n");
+
+const RESERVED_DETAILS = [
+  "Sprint: acme/held (main)",
+  "_id: 64b0000000000000000000e1",
+  "Status: reserved",
+  ON_HOLD_LINE,
+  "Bounty: $10.00 for #42: https://github.com/acme/held/issues/42",
+  "Pool: $0.00 / $10.00 initial · budget: $10",
+  "Merges: 1 (total paid: $0.00)",
+  "Time remaining: 5 days",
+  "Participation: open",
+  `Funding address: ${DEPOSIT_ADDRESS} (chain_id 8453)`,
+].join("\n");
+const RESERVED_FOR_REPO = [
+  "Bounty found for acme/relisted:",
+  "_id: 64b0000000000000000000e1",
+  "Status: reserved",
+  ON_HOLD_LINE,
+  "Bounty: $10.00 for #42: https://github.com/acme/held/issues/42",
+  "Pool: $0.00, Branch: main",
+].join("\n");
+
+const RESERVED_ROUTES = {
+  "GET /v1/sprints": () => [200, { sprints: [], totalRecords: 0, page: 1, totalPages: 0 }],
+  "GET /v1/sprint": (url) => {
+    const sprint = [RESERVED_BOUNTY, RESERVED_PLAIN_SPRINT, ...OTHER_STATUS_SPRINTS].find((s) => s._id === url.searchParams.get("sprint_id"));
+    return sprint ? [200, sprint] : [404, { message: "Sprint not found" }];
+  },
+  "GET /v1/repos/sprint": (url) => {
+    const repo = url.searchParams.get("repo");
+    // getSprintByRepo matches `active` and `funding` sprints only: the repository of a reserved bounty gets a 404 ...
+    if (repo === "held") return [404, { message: "No active sprint found for acme/held" }];
+    // ... and `relisted` stands for an API that starts to return such a bounty.
+    if (repo === "relisted") return [200, RESERVED_BOUNTY];
+    const sprint = [RESERVED_PLAIN_SPRINT, ...OTHER_STATUS_SPRINTS].find((s) => s.repository_name === repo);
+    return sprint ? [200, sprint] : [404, { message: "No active sprint found" }];
+  },
+};
+
+describe("a reserved bounty is shown as payout on hold", () => {
+  let api, server;
+  beforeAll(async () => {
+    api = await startMockApi(RESERVED_ROUTES);
+    server = bootServer({ CC_API_URL: api.url });
+    await server.init();
+  });
+  afterAll(() => { server?.close(); api?.close(); });
+
+  const details = async (sprint) => textOf(await server.call("get_sprint_details", { sprint_id: sprint._id }));
+  const forRepo = async (repo) => textOf(await server.call("get_sprint_for_repo", { owner: "acme", repo }));
+
+  test("get_sprint_details: one line says the payout is on hold, and nothing says how to claim it", async () => {
+    expect(await details(RESERVED_BOUNTY)).toBe(RESERVED_DETAILS);
+  });
+
+  test("get_sprint_for_repo: the 404 for the repository of a reserved bounty keeps today's text", async () => {
+    expect(await forRepo("held")).toBe("No sprint found for acme/held.");
+  });
+
+  test("get_sprint_for_repo: a reserved bounty the API does return is on hold, not 'not live yet'", async () => {
+    expect(await forRepo("relisted")).toBe(RESERVED_FOR_REPO);
+  });
+
+  test("no text for a reserved bounty invites a PR, names a reason, or says task", async () => {
+    for (const txt of [await details(RESERVED_BOUNTY), await forRepo("relisted")]) {
+      expect(txt.split(ON_HOLD_LINE).length - 1, "the hold line appears once").toBe(1);
+      expect(txt).not.toMatch(/\b(fixes|closes|resolves) #\d|paid to the merged|earn nothing|\bsubmit|\bclaim|\bsolver|not live yet|until it is active/i);
+      expect(txt).not.toMatch(/\btasks?\b|\breasons?\b|\bbecause\b/i);
+    }
+  });
+
+  test("a regular sprint with that status keeps today's text: the hold line speaks of a bounty", async () => {
+    const txt = await details(RESERVED_PLAIN_SPRINT);
+    expect(txt).toBe(plainDetails(RESERVED_PLAIN_SPRINT));
+    expect(txt).not.toContain("Payout on hold");
+    expect(await forRepo("plain-held")).toBe(plainForRepo(RESERVED_PLAIN_SPRINT));
+  });
+
+  test.each(OTHER_STATUSES)("%s: a regular sprint and a bounty render exactly as before", async (status) => {
+    const [plain, bounty] = OTHER_STATUS_SPRINTS.filter((s) => s.status === status);
+    const texts = [
+      [await details(plain), plainDetails(plain)],
+      [await details(bounty), bountyDetails(bounty)],
+      [await forRepo(plain.repository_name), plainForRepo(plain)],
+      [await forRepo(bounty.repository_name), bountyForRepo(bounty)],
+    ];
+    for (const [actual, expected] of texts) {
+      expect(actual).toBe(expected);
+      expect(actual).not.toContain("Payout on hold");
+    }
+  });
+
+  test("list_funded_repos asks for active sprints only, so a reserved bounty is never listed", async () => {
+    await server.call("list_funded_repos", {});
+    expect(api.requests.at(-1)).toMatchObject({ path: "/v1/sprints", query: { status: "active" } });
+  });
+
+  test("the README says what `reserved` means, in the tool's own words", () => {
+    const readme = readFileSync(resolve(__dirname, "..", "README.md"), "utf8").split(/\r?\n/);
+    const line = readme.find((l) => l.includes("`reserved`") && l.includes(ON_HOLD_LINE));
+    expect(line, "a README line that names `reserved` and quotes the hold line").toBeDefined();
+    expect(line).toContain(`\`${ON_HOLD_LINE}\``);
+    expect(line).toContain("get_sprint_details");
+    expect(line).not.toMatch(/\btasks?\b|per funder/i);
+  });
+});

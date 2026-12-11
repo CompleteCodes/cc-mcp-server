@@ -170,6 +170,21 @@ function taskClaimRule(n) {
   return `Only a merged PR whose description says Fixes #${n} (or Closes #${n} / Resolves #${n}) is paid; other merges earn nothing.`;
 }
 
+// A bounty whose closing merge is held has `status: 'reserved'` (CompleteCodes/aws#533).
+// The API strips every reason and detail, so the read tools say only what the
+// status means, and print nothing that invites a PR to it: no claim rule and no
+// "paid to the merged PR" promise.
+const PAYOUT_ON_HOLD = "Payout on hold: a merged pull request closed this bounty; it pays nothing more unless the hold is released.";
+
+function isReservedBounty(sprint) {
+  return sprint?.status === "reserved" && sprintTask(sprint) !== null;
+}
+
+/** What a reserved bounty was for: its amount and issue, without who gets paid. */
+function reservedTaskSummary(task) {
+  return `$${task.amount.toFixed(2)} for #${task.number}: ${task.url}`;
+}
+
 /** createSprint requires chain_id: Ethereum Sepolia on the dev API, Base in production. */
 function defaultChainId() {
   return ON_DEV_API ? 11155111 : 8453;
@@ -360,12 +375,15 @@ server.tool(
       : null;
     // A bounty pays its whole pool to one PR: no slider, no per-merge payout.
     const task = sprintTask(sprint);
+    // A reserved bounty has no claim rule: it pays nothing more unless the hold is released.
+    const reserved = isReservedBounty(sprint);
     const text = [
       `Sprint: ${sprint.repository_owner}/${sprint.repository_name} (${sprint.branch || "main"})`,
       `_id: ${sprint._id}`,
       `Status: ${sprint.status}`,
-      task ? `Bounty: ${taskSummary(task)}` : null,
-      task ? taskClaimRule(task.number) : null,
+      reserved ? PAYOUT_ON_HOLD : null,
+      task ? `Bounty: ${reserved ? reservedTaskSummary(task) : taskSummary(task)}` : null,
+      task && !reserved ? taskClaimRule(task.number) : null,
       `Pool: $${(sprint.current_pool || 0).toFixed(2)} / $${(sprint.initial_pool || 0).toFixed(2)} initial · budget: $${sprint.budget || 0}`,
       task ? null : `Next payout: ~$${(sprint.next_payout || 0).toFixed(2)} per merge`,
       task ? null : `Slider: ${((sprint.slider_rate || 0) * 100).toFixed(2)}%`,
@@ -407,12 +425,19 @@ server.tool(
     const status = sprint.status || "unknown";
     const pool = `$${sprint.current_pool?.toFixed(2) || "?"}`;
     const task = sprintTask(sprint);
-    const taskLine = task ? `Bounty: ${taskSummary(task)}\n` : "";
+    // The API answers 404 for the repository of a reserved bounty (it matches `active`
+    // and `funding` only), handled above. Should it ever return one, it is on hold,
+    // not "not live yet".
+    const reserved = isReservedBounty(sprint);
+    const taskLine = task ? `Bounty: ${reserved ? reservedTaskSummary(task) : taskSummary(task)}\n` : "";
     if (status !== "active") {
+      const found = reserved
+        ? `Bounty found for ${owner}/${repo}:`
+        : `${task ? "Bounty" : "Sprint"} found for ${owner}/${repo}, but it is not live yet: no payouts for merged PRs until it is active.`;
       return {
         content: [{
           type: "text",
-          text: `${task ? "Bounty" : "Sprint"} found for ${owner}/${repo}, but it is not live yet: no payouts for merged PRs until it is active.\n_id: ${sprint._id}\nStatus: ${status}\n${taskLine}Pool: ${pool}, Branch: ${sprint.branch || "main"}`,
+          text: `${found}\n_id: ${sprint._id}\nStatus: ${status}\n${reserved ? `${PAYOUT_ON_HOLD}\n` : ""}${taskLine}Pool: ${pool}, Branch: ${sprint.branch || "main"}`,
         }],
       };
     }
