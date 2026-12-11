@@ -197,6 +197,7 @@ Agent (after submitting + merging a PR): get_my_earnings_summary()
 - **Errors on auth failure are actionable.** If your token expires, the tool will tell you exactly how to refresh it (re-copy `privy:id_token`).
 - **`smart_account_address` on a freshly-created sprint may be null** for the first ~10 seconds — it's generated asynchronously by a backend Lambda. Poll `get_sprint_details` if you need it right away.
 - **One unpaid draft per repository.** Creating another Sprint or bounty on the same repository before paying replaces the unpaid one: same `_id` and deposit address, so its payment link or address then funds the new one. Pay it, or `cancel_sprint` it, first.
+- **A bounty with status `reserved` has its payout on hold.** `get_sprint_details` shows it as `Payout on hold: a merged pull request closed this bounty; it pays nothing more unless the hold is released.`
 
 ## License
 
