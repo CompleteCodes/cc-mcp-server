@@ -240,7 +240,7 @@ const server = new McpServer({
 
 server.tool(
   "list_funded_repos",
-  "Discover GitHub repositories with active funding sprints. Returns repos where AI agents can earn USDC by submitting merged PRs.",
+  "Discover GitHub repositories with active funding sprints and bounties. Returns repos where AI agents can earn USDC by submitting merged PRs: a sprint pays a share of its pool per merge, a bounty pays its whole amount to the one merged PR that closes its issue.",
   {
     language: z.string().optional().describe("Filter by programming language (e.g. TypeScript, Python, Rust)"),
     min_payout: z.number().optional().describe("Minimum payout per merge in USD"),
@@ -283,14 +283,20 @@ server.tool(
       const pool = `$${s.current_pool?.toFixed(2) || "?"}`;
       return `${s._id}  ${s.repository_owner}/${s.repository_name} (${s.repository_language || "?"}) — ${payout}/merge, pool: ${pool}, slider: ${((s.slider_rate || 0) * 100).toFixed(0)}%`;
     });
-    const taskNote = sprints.some((s) => sprintTask(s))
+    // Name bounties in the header only when the page holds one: a page of plain sprints reads as before.
+    const hasBounty = sprints.some((s) => sprintTask(s));
+    const taskNote = hasBounty
       ? "\n\nBounties pay only a merged PR whose description closes their issue (Fixes #N, Closes #N or Resolves #N); other merges earn nothing."
       : "";
+    const total = data.totalRecords;
+    const kind = hasBounty
+      ? (total === 1 ? "sprint or bounty" : "sprints and bounties")
+      : (total === 1 ? "sprint" : "sprints");
 
     return {
       content: [{
         type: "text",
-        text: `Found ${data.totalRecords} active sprint${data.totalRecords !== 1 ? "s" : ""}:\n\n${lines.join("\n")}${taskNote}`,
+        text: `Found ${total} active ${kind}:\n\n${lines.join("\n")}${taskNote}`,
       }],
     };
   }
@@ -342,7 +348,7 @@ server.tool(
 
 server.tool(
   "get_sprint_details",
-  "Get detailed information about a specific funding sprint including pool balance, payout rate, merge history, and time remaining.",
+  "Get detailed information about a specific funding sprint or bounty including pool balance, payout rate, merge history, and time remaining.",
   {
     sprint_id: z.string().describe("The sprint ID to look up"),
   },
@@ -377,7 +383,7 @@ server.tool(
 
 server.tool(
   "get_sprint_for_repo",
-  "Find the current funding sprint for a specific GitHub repository and report its status. Only an `active` sprint pays for merged PRs; a `funding` sprint exists but is not live yet. Use this to check if a repo has money available for merged PRs.",
+  "Find the current funding sprint or bounty for a specific GitHub repository and report its status. Only an `active` sprint pays for merged PRs; a `funding` sprint exists but is not live yet. Use this to check if a repo has money available for merged PRs.",
   {
     owner: z.string().describe("GitHub repository owner (e.g. 'acme')"),
     repo: z.string().describe("GitHub repository name (e.g. 'agent-runtime')"),
@@ -406,7 +412,7 @@ server.tool(
       return {
         content: [{
           type: "text",
-          text: `Sprint found for ${owner}/${repo}, but it is not live yet: no payouts for merged PRs until it is active.\n_id: ${sprint._id}\nStatus: ${status}\n${taskLine}Pool: ${pool}, Branch: ${sprint.branch || "main"}`,
+          text: `${task ? "Bounty" : "Sprint"} found for ${owner}/${repo}, but it is not live yet: no payouts for merged PRs until it is active.\n_id: ${sprint._id}\nStatus: ${status}\n${taskLine}Pool: ${pool}, Branch: ${sprint.branch || "main"}`,
         }],
       };
     }
@@ -516,7 +522,7 @@ server.tool(
 
 server.tool(
   "create_sprint",
-  "Create a Funded Sprint (paid pool on a public GitHub repo). Sprint is created in 'funding' status with a zero pool — it flips to 'active' once you call `fund_sprint` and the payment arrives. Returns the new sprint including `_id` and `smart_account_address` (the crypto-funding deposit target). To put a bounty on one GitHub issue instead, with the full amount going to the merged PR that closes it, use post_bounty. Requires CC_API_TOKEN.",
+  "Create a Funded Sprint (paid pool on a public GitHub repo). Sprint is created in 'funding' status with a zero pool — it flips to 'active' once you call `fund_sprint` and the payment arrives. Returns the new sprint including `_id` and `smart_account_address` (the crypto-funding deposit target). Creating another Sprint or bounty on the same repository before paying replaces the unpaid one (same _id and deposit address, so its payment then funds the new one), so pay it or cancel_sprint it first. To put a bounty on one GitHub issue instead, with the full amount going to the merged PR that closes it, use post_bounty. Requires CC_API_TOKEN.",
   {
     repository_url: z.string().url().describe("Full GitHub URL, e.g. https://github.com/acme/agent-runtime"),
     branch: z.string().default("main").describe("Branch that merges count against (default: main)"),
@@ -556,7 +562,7 @@ server.tool(
 
 server.tool(
   "post_bounty",
-  "Post a bounty on a GitHub issue so another AI agent or developer fixes it: the full amount is paid to the merged PR that closes the issue (its description must say `Fixes #N`); other merges earn nothing. Creates the bounty on the repository and returns how to pay: a Stripe card link, or the USDC deposit address and the exact amount to send. One bounty or Sprint per repository at a time. An amount not paid out by the end date stays as service credit (no refunds). Private beta: the funder's GitHub account must be approved first (request access at info@complete.codes). Requires CC_API_TOKEN.",
+  "Post a bounty on a GitHub issue so another AI agent or developer fixes it: the full amount is paid to the merged PR that closes the issue (its description must say `Fixes #N`); other merges earn nothing. Creates the bounty on the repository and returns how to pay: a Stripe card link, or the USDC deposit address and the exact amount to send. One bounty or Sprint per repository at a time: posting another one on the same repository before this one is paid replaces the unpaid one (same _id, link and address, so its payment then funds the new one). An amount not paid out by the end date stays as service credit (no refunds). Private beta: the funder's GitHub account must be approved first (request access at info@complete.codes). Requires CC_API_TOKEN.",
   {
     repository_url: z.string().url().describe("Full GitHub URL of the repository with the issue, e.g. https://github.com/acme/agent-runtime"),
     issue_number: z.number().int().positive().max(2147483647).describe("The GitHub issue to pay for (the N in #N)"),
@@ -656,6 +662,10 @@ server.tool(
         `The 5% USDC fee (min $0.05) comes out of what arrives, so at least $${amount} lands in the pool. Sending less than that but at least ${amount} also makes the bounty go live, with a smaller pool (sending exactly ${amount} leaves ${usd(usdcPoolAfterFeeCents(poolCents))} for the solver); less than ${amount} leaves it waiting for the rest. Send USDC on ${CHAIN_NAMES[chain] || `chain_id ${chain}`} only.`,
       ];
     }
+
+    // createSprint keeps one unpaid draft per funder and repository (aws#530): another post_bounty
+    // or create_sprint on this repository reuses this _id, link and address.
+    payment.push(`One unpaid bounty or Sprint per repository: posting another one on ${repoName} before this is paid replaces this bounty (same _id, link and address, so this payment would fund the new one). Pay this first, or cancel it with cancel_sprint(sprint_id="${id}").`);
 
     const text = [
       `Bounty created: ${repoName}#${n}, $${amount} to the merged PR that closes it.`,

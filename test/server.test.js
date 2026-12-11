@@ -133,26 +133,37 @@ describe("MCP server boots cleanly", () => {
     expect(task.inputSchema.properties.duration_days).toMatchObject({ default: 14 });
     expect(task.description).toContain("Fixes #N");
     expect(task.description).toContain("Post a bounty on a GitHub issue");
-    expect(task.description).toContain("One bounty or Sprint per repository at a time.");
-    expect(task.description).not.toMatch(/unpaid/i);
+    expect(task.description).toContain("One bounty or Sprint per repository at a time: posting another one on the same repository before this one is paid replaces the unpaid one (same _id, link and address, so its payment then funds the new one).");
+    expect(task.description).not.toMatch(/per funder|one unpaid (funded )?(sprint|task)/i);
     expect(task.inputSchema.properties.issue_number).toMatchObject({ maximum: 2147483647 });
     const createSprint = tools.find((t) => t.name === "create_sprint").description;
     expect(createSprint).toContain("use post_bounty");
-    expect(createSprint).not.toMatch(/unpaid/i);
+    expect(createSprint).toContain("Creating another Sprint or bounty on the same repository before paying replaces the unpaid one (same _id and deposit address, so its payment then funds the new one), so pay it or cancel_sprint it first.");
+    expect(createSprint).not.toMatch(/per funder|one unpaid (funded )?(sprint|task)/i);
   });
 
-  test("no tool, schema or package field calls a bounty a task or warns about unpaid drafts", async () => {
+  test("the read tools' descriptions name bounties next to sprints", async () => {
+    const { tools } = (await server.list()).result;
+    const description = (name) => tools.find((t) => t.name === name).description;
+    expect(description("list_funded_repos")).toContain("active funding sprints and bounties");
+    expect(description("list_funded_repos")).toContain("a bounty pays its whole amount to the one merged PR that closes its issue");
+    expect(description("get_sprint_details")).toContain("a specific funding sprint or bounty");
+    expect(description("get_sprint_for_repo")).toContain("the current funding sprint or bounty");
+  });
+
+  test("no tool, schema or package field calls a bounty a task or repeats the retired per-funder draft claim", async () => {
     const { tools } = (await server.list()).result;
     for (const t of tools) {
-      expect(JSON.stringify(t), t.name).not.toMatch(/\btasks?\b|unpaid/i);
+      expect(JSON.stringify(t), t.name).not.toMatch(/\btasks?\b|per funder|one unpaid (funded )?(sprint|task)/i);
     }
     expect(PKG.description).toMatch(/\bbount(y|ies)\b/i);
     expect(PKG.description).not.toMatch(/\btasks?\b/i);
     expect(PKG.keywords).toContain("bounties");
-    // README.md ships in the npm package: it names post_bounty, never the old tool or the draft warning.
+    // README.md ships in the npm package: it names post_bounty, never the old tool, a task or the retired
+    // per-funder draft claim. paid[ _-]task stays: `_` is a word character, so \btasks?\b misses post_paid_task.
     const readme = readFileSync(resolve(__dirname, "..", "README.md"), "utf8");
     expect(readme).toContain("`post_bounty`");
-    expect(readme).not.toMatch(/paid[ _-]task|unpaid/i);
+    expect(readme).not.toMatch(/paid[ _-]task|\btasks?\b|per funder/i);
   });
 });
 
@@ -253,7 +264,7 @@ describe("authenticated tools surface an actionable error without CC_API_TOKEN",
     { name: "update_sprint",      args: { sprint_id: "deadbeefdeadbeefdeadbeef", slider_rate: 0.02 } },
     { name: "cancel_sprint",      args: { sprint_id: "deadbeefdeadbeefdeadbeef" } },
     { name: "fund_sprint",        args: { sprint_id: "deadbeefdeadbeefdeadbeef", unit_amount: 1000, unit_amount_after_fees: 900 } },
-    { name: "post_bounty",     args: { repository_url: "https://github.com/a/b", issue_number: 1, amount_usd: 100 } },
+    { name: "post_bounty",        args: { repository_url: "https://github.com/a/b", issue_number: 1, amount_usd: 100 } },
     { name: "get_my_earnings",    args: {} },
     { name: "get_my_earnings_summary", args: {} },
   ])("$name → CC_API_TOKEN error", async ({ name, args }) => {
@@ -615,18 +626,22 @@ describe("post_bounty posts a bounty on a GitHub issue", () => {
     expect(txt).toContain("- A PR merged by its own author is not paid.");
     expect(txt).toContain("- Before the merge, the solver must sign in at https://app.complete.codes with the GitHub account that authors the PR; otherwise the merge pays nothing and the bounty stays open for another PR.");
     expect(txt).toContain("- The solver must also accept the Platform Terms there; otherwise the payout is held until they do.");
-    expect(txt).not.toMatch(/unpaid|replaces/i);
+    expect(txt).toContain(`One unpaid bounty or Sprint per repository: posting another one on acme/widgets before this is paid replaces this bounty (same _id, link and address, so this payment would fund the new one). Pay this first, or cancel it with cancel_sprint(sprint_id="${TASK_IDS.widgets}").`);
+    expect(txt).not.toMatch(/per funder|one unpaid (funded )?(sprint|task)/i);
     expect(txt).not.toMatch(/\btasks?\b/i);
     expect(txt).not.toContain("app-dev.complete.codes");
     expect(txt).toContain("If no PR closing #42 is merged by the end date, the amount is not refunded: it stays as service credit for a renewal.");
   });
 
   test("the README example is this tool's output (card, $100, 14 days)", async () => {
-    const readme = readFileSync(resolve(__dirname, "..", "README.md"), "utf8").split("\n");
+    // Split on \r?\n so that a checkout with CRLF line endings does not fail this test.
+    const readme = readFileSync(resolve(__dirname, "..", "README.md"), "utf8").split(/\r?\n/);
     const from = readme.findIndex((l) => l.startsWith("→ Bounty created: "));
     expect(from).toBeGreaterThan(-1);
+    const end = readme.indexOf("```", from);
+    expect(end).toBeGreaterThan(from);
     const shown = readme
-      .slice(from, from + readme.slice(from).indexOf("```"))
+      .slice(from, end)
       .map((l) => l.replace(/^(→ |  )/, ""))
       .join("\n");
     const resp = await server.call("post_bounty", { repository_url: "https://github.com/acme/agent-runtime", issue_number: 42, amount_usd: 100 });
@@ -689,7 +704,8 @@ describe("post_bounty posts a bounty on a GitHub issue", () => {
     expect(txt).toContain(`Pay with USDC: send exactly ${send} USDC on Base (chain_id 8453) to ${DEPOSIT_ADDRESS}.`);
     expect(txt).toContain(`so at least $${amount_usd.toFixed(2)} lands in the pool.`);
     expect(txt).toContain(`Sending less than that but at least ${amount_usd.toFixed(2)} also makes the bounty go live, with a smaller pool (sending exactly ${amount_usd.toFixed(2)} leaves ${short} for the solver); less than ${amount_usd.toFixed(2)} leaves it waiting for the rest.`);
-    expect(txt).not.toMatch(/\btasks?\b|unpaid/i);
+    expect(txt).toContain(`One unpaid bounty or Sprint per repository: posting another one on acme/widgets before this is paid replaces this bounty (same _id, link and address, so this payment would fund the new one). Pay this first, or cancel it with cancel_sprint(sprint_id="${TASK_IDS.widgets}").`);
+    expect(txt).not.toMatch(/\btasks?\b|per funder|one unpaid (funded )?(sprint|task)/i);
   });
 
   test("usdc: no deposit address at creation → polls GET /v1/sprint until it appears", async () => {
@@ -885,9 +901,10 @@ const DONE_USDC_TASK_SPRINT = {
 };
 const DISPLAY_SPRINTS = [NON_TASK_SPRINT, TASK_SPRINT, FUNDING_TASK_SPRINT, DONE_USDC_TASK_SPRINT];
 const DISPLAY_ROUTES = {
-  // language=TypeScript lists only the non-task sprint.
+  // language=TypeScript lists only the non-task sprint, language=Rust only the bounty.
   "GET /v1/sprints": (url) => {
-    const sprints = url.searchParams.get("language") === "TypeScript" ? [NON_TASK_SPRINT] : [NON_TASK_SPRINT, TASK_SPRINT];
+    const language = url.searchParams.get("language");
+    const sprints = language === "TypeScript" ? [NON_TASK_SPRINT] : language === "Rust" ? [TASK_SPRINT] : [NON_TASK_SPRINT, TASK_SPRINT];
     return [200, { sprints, totalRecords: sprints.length, page: 1, totalPages: 1 }];
   },
   "GET /v1/sprint": (url) => {
@@ -900,6 +917,8 @@ const DISPLAY_ROUTES = {
   },
 };
 const NON_TASK_LIST_LINE = "64b0000000000000000000d1  acme/live (TypeScript) — ~$8.00/merge, pool: $500.00, slider: 2%";
+const TASK_LIST_LINE = "64b0000000000000000000d2  acme/widgets (Rust) — bounty: $10.00 for #42, paid to the merged PR that closes it: https://github.com/acme/widgets/issues/42";
+const TASK_LIST_NOTE = "Bounties pay only a merged PR whose description closes their issue (Fixes #N, Closes #N or Resolves #N); other merges earn nothing.";
 const TASK_LINE = "Bounty: $10.00 for #42, paid to the merged PR that closes it: https://github.com/acme/widgets/issues/42";
 const TASK_CLAIM = "Only a merged PR whose description says Fixes #42 (or Closes #42 / Resolves #42) is paid; other merges earn nothing.";
 
@@ -937,12 +956,22 @@ describe("read tools show task sprints as bounties", () => {
 
   test("list_funded_repos: a bounty shows its amount, issue and who gets paid", async () => {
     expect(textOf(await server.call("list_funded_repos", {}))).toBe([
-      "Found 2 active sprints:",
+      "Found 2 active sprints and bounties:",
       "",
       NON_TASK_LIST_LINE,
-      "64b0000000000000000000d2  acme/widgets (Rust) — bounty: $10.00 for #42, paid to the merged PR that closes it: https://github.com/acme/widgets/issues/42",
+      TASK_LIST_LINE,
       "",
-      "Bounties pay only a merged PR whose description closes their issue (Fixes #N, Closes #N or Resolves #N); other merges earn nothing.",
+      TASK_LIST_NOTE,
+    ].join("\n"));
+  });
+
+  test("list_funded_repos: a page with a single bounty says 'sprint or bounty'", async () => {
+    expect(textOf(await server.call("list_funded_repos", { language: "Rust" }))).toBe([
+      "Found 1 active sprint or bounty:",
+      "",
+      TASK_LIST_LINE,
+      "",
+      TASK_LIST_NOTE,
     ].join("\n"));
   });
 
@@ -996,7 +1025,7 @@ describe("read tools show task sprints as bounties", () => {
       "Branch: main",
     ].join("\n"));
     expect(textOf(await server.call("get_sprint_for_repo", { owner: "acme", repo: "gadgets" }))).toBe([
-      "Sprint found for acme/gadgets, but it is not live yet: no payouts for merged PRs until it is active.",
+      "Bounty found for acme/gadgets, but it is not live yet: no payouts for merged PRs until it is active.",
       "_id: 64b0000000000000000000d3",
       "Status: funding",
       "Bounty: $25.00 for #7, paid to the merged PR that closes it: https://github.com/acme/gadgets/issues/7",

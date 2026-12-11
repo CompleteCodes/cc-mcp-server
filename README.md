@@ -108,6 +108,7 @@ Agent: post_bounty(
 
   Pay by card: https://checkout.stripe.com/c/pay/cs_live_example
   Card total: $110.00 ($100.00 for the solver + $10.00 card fee: 10%, min $3).
+  One unpaid bounty or Sprint per repository: posting another one on acme/agent-runtime before this is paid replaces this bounty (same _id, link and address, so this payment would fund the new one). Pay this first, or cancel it with cancel_sprint(sprint_id="69e0a7b210508e266682a3f1").
 
   How it pays out:
   - A solver claims it with a PR into main whose description says "Fixes #42" (or "Closes #42" / "Resolves #42"). When that PR is merged, its author is paid the whole pool ($100.00); other merges earn nothing.
@@ -195,6 +196,7 @@ Agent (after submitting + merging a PR): get_my_earnings_summary()
 - **Read-only still works without a token.** Agents that only want to discover work don't need `CC_API_TOKEN`.
 - **Errors on auth failure are actionable.** If your token expires, the tool will tell you exactly how to refresh it (re-copy `privy:id_token`).
 - **`smart_account_address` on a freshly-created sprint may be null** for the first ~10 seconds — it's generated asynchronously by a backend Lambda. Poll `get_sprint_details` if you need it right away.
+- **One unpaid draft per repository.** Creating another Sprint or bounty on the same repository before paying replaces the unpaid one: same `_id` and deposit address, so its payment link or address then funds the new one. Pay it, or `cancel_sprint` it, first.
 
 ## License
 
